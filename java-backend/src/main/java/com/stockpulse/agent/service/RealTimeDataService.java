@@ -33,6 +33,7 @@ public class RealTimeDataService {
     private final ScreeningResultRepository screeningResultRepository;
     private final SignalPredictionRepository signalPredictionRepository;
     private final HeikinAshiSignalRepository heikinAshiSignalRepository;
+    private final StockInfoService stockInfoService;
     
     private final ExecutorService executorService = Executors.newFixedThreadPool(10);
     
@@ -102,7 +103,7 @@ public class RealTimeDataService {
             YahooFinanceService.StockQuote quote = quoteOpt.get();
             
             // Get stock info
-            Optional<YahooFinanceService.StockInfo> stockInfoOpt = yahooFinanceService.getStockInfo(ticker);
+            Optional<YahooFinanceService.StockInfo> stockInfoOpt = stockInfoService.getStockInfo(ticker);
             
             // Update or create stock entity
             updateStockEntity(ticker, stockInfoOpt);
@@ -116,23 +117,37 @@ public class RealTimeDataService {
     }
     
     private void updateStockEntity(String ticker, Optional<YahooFinanceService.StockInfo> stockInfoOpt) {
+        // A new row gets the ticker as its name (name is NOT NULL) and no made-up sector;
+        // company info fills it in when a source has it.
         Stock stock = stockRepository.findByTicker(ticker)
             .orElse(Stock.builder()
                 .ticker(ticker)
-                .name(ticker + " Inc.")
-                .sector("Technology")
-                .industry("Software")
+                .name(ticker)
                 .build());
-        
-        if (stockInfoOpt.isPresent()) {
-            YahooFinanceService.StockInfo stockInfo = stockInfoOpt.get();
-            stock.setName(stockInfo.getLongName());
-            stock.setSector(stockInfo.getSector());
-            stock.setIndustry(stockInfo.getIndustry());
-            stock.setMarketCap(stockInfo.getMarketCap());
-        }
-        
+
+        stockInfoOpt.ifPresent(info -> applyStockInfo(stock, info));
+
         stockRepository.save(stock);
+    }
+
+    /** Copies what the source actually returned; a missing field never erases a known one. */
+    static void applyStockInfo(Stock stock, YahooFinanceService.StockInfo info) {
+        if (info.getLongName() != null && !info.getLongName().isBlank()) {
+            stock.setName(info.getLongName().length() > 255 ? info.getLongName().substring(0, 255) : info.getLongName());
+        }
+        if (info.getSector() != null) {
+            stock.setSector(truncate(info.getSector(), 100));
+        }
+        if (info.getIndustry() != null) {
+            stock.setIndustry(truncate(info.getIndustry(), 100));
+        }
+        if (info.getMarketCap() != null) {
+            stock.setMarketCap(info.getMarketCap());
+        }
+    }
+
+    private static String truncate(String value, int max) {
+        return value.length() > max ? value.substring(0, max) : value;
     }
     
     static final ZoneId MARKET_ZONE = ZoneId.of("America/New_York");
@@ -217,7 +232,7 @@ public class RealTimeDataService {
             }
 
             YahooFinanceService.StockQuote quote = quoteOpt.get();
-            Optional<YahooFinanceService.StockInfo> stockInfoOpt = yahooFinanceService.getStockInfo(ticker);
+            Optional<YahooFinanceService.StockInfo> stockInfoOpt = stockInfoService.getStockInfo(ticker);
 
             // Ensure the Stock entity exists before creating screening result (foreign key constraint)
             updateStockEntity(ticker, stockInfoOpt);
@@ -230,8 +245,8 @@ public class RealTimeDataService {
             
             ScreeningResult screeningResult = ScreeningResult.builder()
                 .ticker(ticker)
-                .name(stockInfoOpt.map(YahooFinanceService.StockInfo::getLongName).orElse(ticker + " Inc."))
-                .sector(stockInfoOpt.map(YahooFinanceService.StockInfo::getSector).orElse("Technology"))
+                .name(stockInfoOpt.map(YahooFinanceService.StockInfo::getLongName).orElse(ticker))
+                .sector(stockInfoOpt.map(YahooFinanceService.StockInfo::getSector).orElse(null))
                 .screeningDate(LocalDateTime.now())
                 .currentPrice(quote.getPrice())
                 .screeningScore(BigDecimal.valueOf(screeningScore))
@@ -242,11 +257,11 @@ public class RealTimeDataService {
                 .adxStrength(BigDecimal.valueOf(Math.random() * 40 + 20)) // Simplified
                 .stochPosition(BigDecimal.valueOf(Math.random() * 100))
                 .rsi(BigDecimal.valueOf(Math.random() * 40 + 30))
-                .marketCap(stockInfoOpt.map(YahooFinanceService.StockInfo::getMarketCap).orElse(0L))
+                .marketCap(stockInfoOpt.map(YahooFinanceService.StockInfo::getMarketCap).orElse(null))
                 .peRatio(stockInfoOpt.map(YahooFinanceService.StockInfo::getPeRatio).orElse(null))
-                .beta(stockInfoOpt.map(YahooFinanceService.StockInfo::getBeta).orElse(BigDecimal.valueOf(1.0)))
-                .fiftyTwoWeekHigh(stockInfoOpt.map(YahooFinanceService.StockInfo::getFiftyTwoWeekHigh).orElse(quote.getPrice()))
-                .fiftyTwoWeekLow(stockInfoOpt.map(YahooFinanceService.StockInfo::getFiftyTwoWeekLow).orElse(quote.getPrice()))
+                .beta(stockInfoOpt.map(YahooFinanceService.StockInfo::getBeta).orElse(null))
+                .fiftyTwoWeekHigh(stockInfoOpt.map(YahooFinanceService.StockInfo::getFiftyTwoWeekHigh).orElse(null))
+                .fiftyTwoWeekLow(stockInfoOpt.map(YahooFinanceService.StockInfo::getFiftyTwoWeekLow).orElse(null))
                 .build();
             
             screeningResultRepository.save(screeningResult);
@@ -266,7 +281,7 @@ public class RealTimeDataService {
             }
             
             YahooFinanceService.StockQuote quote = quoteOpt.get();
-            Optional<YahooFinanceService.StockInfo> stockInfoOpt = yahooFinanceService.getStockInfo(ticker);
+            Optional<YahooFinanceService.StockInfo> stockInfoOpt = stockInfoService.getStockInfo(ticker);
             
             // Determine signal type based on price movement
             SignalPrediction.SignalType signalType = determineSignalType(quote.getChangePercent());
@@ -518,7 +533,7 @@ public class RealTimeDataService {
                 YahooFinanceService.HistoricalData historicalData = historicalDataOpt.get();
 
                 // Ensure stock entity exists first
-                updateStockEntity(ticker, yahooFinanceService.getStockInfo(ticker));
+                updateStockEntity(ticker, stockInfoService.getStockInfo(ticker));
 
                 // Convert and save each day's data
                 for (Map.Entry<LocalDateTime, YahooFinanceService.HistoricalData.PriceData> entry :

@@ -205,6 +205,19 @@ public class GoFinService {
         });
     }
 
+    /** GICS sector and sub-industry, from GoFin's S&P 500 list. */
+    public record GicsClassification(String sector, String subIndustry) { }
+
+    /** GICS classification for an S&P 500 member GoFin covers; empty otherwise. */
+    public Optional<GicsClassification> gicsFor(String ticker) {
+        return signalsFor(ticker)
+                .map(entry -> entry.path("gics"))
+                .filter(gics -> gics.hasNonNull("sector") && !gics.path("sector").asText().isBlank())
+                .map(gics -> new GicsClassification(
+                        gics.path("sector").asText(),
+                        gics.hasNonNull("subIndustry") ? gics.path("subIndustry").asText() : null));
+    }
+
     static String normalizeTicker(String ticker) {
         if (ticker == null) {
             return null;

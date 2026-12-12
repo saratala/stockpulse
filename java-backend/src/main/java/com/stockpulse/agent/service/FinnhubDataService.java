@@ -33,6 +33,7 @@ public class FinnhubDataService {
     private String apiKey;
 
     private final ObjectMapper objectMapper;
+    private final FinnhubRateLimiter rateLimiter;
     private final RestTemplate restTemplate = new RestTemplate();
 
     @Data
@@ -234,6 +235,82 @@ public class FinnhubDataService {
     /**
      * Get company profile
      */
+    /**
+     * Company fundamentals (name, market cap, P/E, beta, 52-week range, Finnhub industry)
+     * from /stock/profile2 and /stock/metric. Two calls, rate-limited; waits at most
+     * {@code maxWait} for quota and returns empty if there is none, the key is missing,
+     * or Finnhub doesn't know the symbol.
+     */
+    public Optional<YahooFinanceService.StockInfo> getStockInfo(String ticker, java.time.Duration maxWait) {
+        if (!isConfigured() || ticker == null || ticker.isBlank()) {
+            return Optional.empty();
+        }
+        if (!rateLimiter.acquire(2, maxWait)) {
+            log.debug("Finnhub quota busy; skipping stock info for {}", ticker);
+            return Optional.empty();
+        }
+        // Finnhub writes share classes with a dot (BRK.B); some feeds use a dash.
+        String symbol = ticker.trim().toUpperCase().replace('-', '.');
+        try {
+            String profile = restTemplate.getForObject(
+                    String.format("%s/stock/profile2?symbol=%s&token=%s", FINNHUB_API_BASE, symbol, apiKey), String.class);
+            String metric = restTemplate.getForObject(
+                    String.format("%s/stock/metric?symbol=%s&metric=all&token=%s", FINNHUB_API_BASE, symbol, apiKey), String.class);
+            return parseStockInfo(ticker, objectMapper.readTree(profile == null ? "{}" : profile),
+                    objectMapper.readTree(metric == null ? "{}" : metric));
+        } catch (Exception e) {
+            log.warn("Finnhub stock info for {} failed: {}", ticker, e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Maps Finnhub profile2 + metric responses. Finnhub reports market cap in millions of
+     * USD. Fields Finnhub leaves out stay null: nothing is invented. Sector and industry
+     * both get Finnhub's single industry label; StockInfoService replaces them with GICS
+     * where it has it.
+     */
+    static Optional<YahooFinanceService.StockInfo> parseStockInfo(String ticker, JsonNode profile, JsonNode metricRoot) {
+        String name = profile.path("name").asText("").trim();
+        if (name.isEmpty()) {
+            return Optional.empty(); // Finnhub returns {} for symbols it doesn't cover
+        }
+        JsonNode metric = metricRoot.path("metric");
+        String industry = blankToNull(profile.path("finnhubIndustry").asText(""));
+        Long marketCap = positive(profile.path("marketCapitalization"))
+                .map(millions -> BigDecimal.valueOf(millions).multiply(BigDecimal.valueOf(1_000_000L)).longValue())
+                .orElse(null);
+        BigDecimal pe = positive(metric.path("peTTM"))
+                .or(() -> positive(metric.path("peBasicExclExtraTTM")))
+                .map(BigDecimal::valueOf).orElse(null);
+        BigDecimal beta = metric.path("beta").isNumber() ? BigDecimal.valueOf(metric.path("beta").asDouble()) : null;
+
+        return Optional.of(YahooFinanceService.StockInfo.builder()
+                .ticker(ticker)
+                .longName(name)
+                .sector(industry)
+                .industry(industry)
+                .marketCap(marketCap)
+                .peRatio(pe)
+                .beta(beta)
+                .fiftyTwoWeekHigh(positive(metric.path("52WeekHigh")).map(BigDecimal::valueOf).orElse(null))
+                .fiftyTwoWeekLow(positive(metric.path("52WeekLow")).map(BigDecimal::valueOf).orElse(null))
+                .lastUpdated(LocalDateTime.now())
+                .build());
+    }
+
+    private static Optional<Double> positive(JsonNode node) {
+        if (!node.isNumber()) {
+            return Optional.empty();
+        }
+        double value = node.asDouble();
+        return Double.isFinite(value) && value > 0 ? Optional.of(value) : Optional.empty();
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
+    }
+
     public Optional<Map<String, Object>> getCompanyProfile(String ticker) {
         if (!isConfigured()) {
             return Optional.empty();

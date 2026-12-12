@@ -12,7 +12,8 @@ Output shape (schemaVersion 1):
       "symbol": "AAPL", "security": "Apple Inc.",
       "metrics": {...latest shared daily metrics...},
       "history": [{"date", "close", "rsi"}, ...],          # oldest first, up to 7 days
-      "radars": {"sma": {...}, "sip": {...}, "meme": {...}}  # only radars with a result
+      "radars": {"sma": {...}, "sip": {...}, "meme": {...}}, # only radars with a result
+      "gics": {"sector": "...", "subIndustry": "..."}        # S&P 500 members only
     }
   }
 }
@@ -136,6 +137,19 @@ def _load_shared(shared_db: Path, symbols: dict) -> str | None:
                     })
                     if row["as_of_date"] == data_as_of:
                         entry["metrics"] = _metrics_from_row(row)
+
+        if _has_table(conn, "sp500_constituents"):
+            # GICS classification from GoFin's S&P 500 list (Wikipedia), used by StockPulse
+            # for sector/industry. Only symbols GoFin already has data for get it.
+            latest = conn.execute("SELECT MAX(as_of_date) FROM sp500_constituents").fetchone()[0]
+            if latest:
+                for row in conn.execute(
+                    "SELECT symbol, gics_sector, gics_sub_industry FROM sp500_constituents WHERE as_of_date=?",
+                    (latest,),
+                ):
+                    entry = symbols.get(row["symbol"])
+                    if entry is not None and row["gics_sector"]:
+                        entry["gics"] = {"sector": row["gics_sector"], "subIndustry": row["gics_sub_industry"]}
 
         if _has_table(conn, "radar_outcomes"):
             for row in conn.execute("SELECT * FROM radar_outcomes"):
