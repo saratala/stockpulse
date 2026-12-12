@@ -7,6 +7,11 @@ services:
       context: ./java-backend
       dockerfile: Dockerfile
     container_name: stockpulse-java-final
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
     ports:
       - "8181:8181"
     environment:
@@ -31,7 +36,13 @@ services:
       - ALPACA_KEY_ID=${ALPACA_KEY_ID:-}
       - ALPACA_SECRET_KEY=${ALPACA_SECRET_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GOFIN_PUBLISH_DIR=/gofin/publish
+      - GOFIN_CONTROL_DIR=/gofin-control
       - JAVA_OPTS=-Xmx2g -Xms1g -XX:+UseG1GC
+    volumes:
+      # GoFin radar pages (read-only) and the runner's status/export/trigger files
+      - ${GOFIN_DIR:-../GoFin}/publish:/gofin/publish:ro
+      - gofin_control:/gofin-control
     depends_on:
       db:
         condition: service_healthy
@@ -67,6 +78,27 @@ services:
       - PORT=3010
     stdin_open: true
     tty: true
+
+  # GoFin market radars: runs the GoFin pipeline after each US close (and on demand from
+  # the Radars page), writing pages into the GoFin checkout and status/signals into gofin_control.
+  gofin:
+    build:
+      context: ./gofin-runner
+    container_name: stockpulse-gofin
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      - GOFIN_MARKET=${GOFIN_MARKET:-USA}
+      - GOFIN_RUN_TIME=${GOFIN_RUN_TIME:-16:45}
+      - GOFIN_TZ=America/New_York
+      - GOFIN_RUN_ON_START=${GOFIN_RUN_ON_START:-stale}
+    volumes:
+      - ${GOFIN_DIR:-../GoFin}:/gofin
+      - gofin_control:/control
+    restart: unless-stopped
 
   # PostgreSQL Database with TimescaleDB
   db:
@@ -107,3 +139,4 @@ services:
 volumes:
   pgdata:
   redis_data:
+  gofin_control:

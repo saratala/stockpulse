@@ -4,6 +4,7 @@ import { SchedulerStatus } from '../components/SchedulerStatus';
 import GlassContainer from '../components/GlassContainer';
 import GlassButton from '../components/GlassButton';
 import LoadingSpinner from '../components/LoadingSpinner';
+import GoFinHighlights from '../components/GoFinHighlights';
 import { RealTimeConnectionStatus } from '../components/RealTimePriceIndicator';
 import { useRealTimePrices } from '../hooks/useRealTimePrices';
 import {
@@ -90,10 +91,10 @@ const Dashboard = () => {
       color: 'from-green-500 to-emerald-500'
     },
     {
-      title: 'History',
-      description: 'View signal history',
-      path: '/predictions-history',
-      icon: '📈',
+      title: 'Market Radars',
+      description: 'End-of-day SMA, SIP, options and meme scans',
+      path: '/radars',
+      icon: '📡',
       color: 'from-orange-500 to-amber-500'
     }
   ];
@@ -127,6 +128,9 @@ const Dashboard = () => {
               </Link>
             ))}
           </div>
+
+          {/* GoFin radar picks */}
+          <GoFinHighlights />
 
           {/* System Status */}
           <SchedulerStatus />
