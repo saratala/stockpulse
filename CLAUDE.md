@@ -47,3 +47,9 @@
 - Disabled by default (`TRADING_ENABLED=false`), paper endpoint by default
 - Never change `ALPACA_BASE_URL` to the live endpoint without the user explicitly asking
 - Docs: `docs/PAPER_TRADING.md`
+
+### GoFin Market Radars
+- `gofin` compose service (`gofin-runner/`) runs the GoFin Python pipeline from `../GoFin` (`GOFIN_DIR`) after each US close and on demand
+- Backend reads its output via `java-backend/.../gofin/` (`/api/v1/gofin/*`); UI: `/radars`, GoFin card on Stock Analysis, Radar Picks on Dashboard
+- Docs: `docs/GOFIN_INTEGRATION.md`
+

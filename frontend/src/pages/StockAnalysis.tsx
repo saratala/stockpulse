@@ -20,6 +20,7 @@ import { XAxis, YAxis, ResponsiveContainer, AreaChart, Area, Tooltip, ComposedCh
 import GlassContainer from '../components/GlassContainer';
 import GlassButton from '../components/GlassButton';
 import LoadingSpinner from '../components/LoadingSpinner';
+import GoFinSignalsCard from '../components/GoFinSignalsCard';
 import { fetch15MinBars, fetchDataAvailability, fetchMassiveDataForDate, AggregatedBar, DataAvailability } from '../services/api';
 import '../styles/glassmorphism.css';
 
@@ -217,7 +218,7 @@ const StockAnalysis: React.FC = () => {
 
   if (error) {
     return (
-      <div className="min-h-screen flex items-center justify-center p-4" style={{ background: 'var(--bg-primary)' }}>
+      <div className="min-h-screen flex flex-col items-center justify-center p-4" style={{ background: 'var(--bg-primary)' }}>
         <GlassContainer variant="bearish" className="max-w-md w-full">
           <div className="p-8 text-center">
             <AlertTriangle className="w-16 h-16 mx-auto mb-4 text-red-400" />
@@ -228,6 +229,12 @@ const StockAnalysis: React.FC = () => {
             </GlassButton>
           </div>
         </GlassContainer>
+        {/* GoFin covers more symbols than StockPulse tracks, so still show what it has */}
+        {ticker && (
+          <div className="max-w-3xl w-full mt-6">
+            <GoFinSignalsCard ticker={ticker} />
+          </div>
+        )}
       </div>
     );
   }
@@ -396,6 +403,9 @@ const StockAnalysis: React.FC = () => {
                     </div>
                   </div>
                 </GlassContainer>
+
+                {/* GoFin end-of-day radars */}
+                {ticker && <GoFinSignalsCard ticker={ticker} />}
 
                 {/* Intraday Chart - 15 Minute Bars */}
                 <GlassContainer>

@@ -34,7 +34,7 @@ export const useRealTimeUpdates = <T>(
     isConnected: false
   });
 
-  const intervalRef = useRef<number | null>(null);
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mountedRef = useRef(true);
   const retryCountRef = useRef(0);
   const maxRetries = 3;

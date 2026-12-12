@@ -21,8 +21,8 @@ spring:
     properties:
       hibernate:
         dialect: org.hibernate.dialect.PostgreSQLDialect
-        format_sql: true
-        use_sql_comments: true
+        format_sql: false
+        use_sql_comments: false
   
   data:
     redis:
@@ -53,11 +53,15 @@ server:
     context-path: /api/v1
 
 logging:
+  # Per-statement SQL and bind-parameter logging produced gigabytes of log per day and
+  # made real errors unsearchable. Turn them back on locally with LOG_LEVEL_SQL=DEBUG
+  # and LOG_LEVEL_SQL_BINDS=TRACE.
   level:
-    com.stockpulse.agent: DEBUG
+    com.stockpulse.agent: ${LOG_LEVEL_APP:INFO}
     org.springframework.web: INFO
-    org.hibernate.SQL: DEBUG
-    org.hibernate.type.descriptor.sql.BasicBinder: TRACE
+    org.hibernate.SQL: ${LOG_LEVEL_SQL:WARN}
+    org.hibernate.orm.jdbc.bind: ${LOG_LEVEL_SQL_BINDS:WARN}
+    org.hibernate.type.descriptor.sql.BasicBinder: ${LOG_LEVEL_SQL_BINDS:WARN}
   pattern:
     console: "%d{yyyy-MM-dd HH:mm:ss} - %msg%n"
     file: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"
@@ -85,6 +89,10 @@ app:
     session-hours: ${APP_SESSION_HOURS:168}
   cors:
     allowed-origins: ${APP_CORS_ORIGINS:http://localhost:3010}
+  # GoFin market radars (docker-compose service "gofin")
+  gofin:
+    publish-dir: ${GOFIN_PUBLISH_DIR:/gofin/publish}
+    control-dir: ${GOFIN_CONTROL_DIR:/gofin-control}
   stock-data:
     api:
       yahoo-finance:
