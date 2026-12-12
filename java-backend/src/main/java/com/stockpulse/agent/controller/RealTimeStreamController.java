@@ -23,7 +23,6 @@ import java.util.concurrent.TimeUnit;
  */
 @RestController
 @RequestMapping("/stream")
-@CrossOrigin(origins = "*")
 public class RealTimeStreamController {
 
     private static final Logger logger = LoggerFactory.getLogger(RealTimeStreamController.class);

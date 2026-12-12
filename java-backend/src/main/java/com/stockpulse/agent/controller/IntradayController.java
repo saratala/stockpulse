@@ -21,7 +21,6 @@ import java.util.Map;
 @RequestMapping("/intraday")
 @RequiredArgsConstructor
 @Slf4j
-@CrossOrigin(origins = "*")
 public class IntradayController {
 
     private final IntradayPriceRepository intradayPriceRepository;

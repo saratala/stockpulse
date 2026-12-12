@@ -18,7 +18,6 @@ import java.util.Map;
 @RequestMapping("/validation")
 @RequiredArgsConstructor
 @Slf4j
-@CrossOrigin(origins = "*")
 public class PredictionValidationController {
 
     private final PredictionValidationService validationService;
