@@ -8,6 +8,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Mono;
 
 import java.math.BigDecimal;
@@ -31,6 +32,14 @@ public class YahooFinanceService {
     
     @Value("${app.stock-data.api.yahoo-finance.timeout:10000}")
     private int timeout;
+
+    /**
+     * Yahoo answers quoteSummary (v10) with 401/403 for clients without its session cookie.
+     * Once that happens, retrying every scheduler cycle just floods the log with stack
+     * traces, so stock-info lookups pause for this long and callers get Optional.empty().
+     */
+    static final Duration STOCK_INFO_BACKOFF = Duration.ofHours(6);
+    private volatile Instant stockInfoBlockedUntil = Instant.EPOCH;
     
     @Cacheable(value = "stock-quotes", key = "#ticker")
     public Optional<StockQuote> getCurrentQuote(String ticker) {
@@ -63,7 +72,10 @@ public class YahooFinanceService {
     @Cacheable(value = "stock-info", key = "#ticker")
     public Optional<StockInfo> getStockInfo(String ticker) {
         log.debug("Fetching stock info for ticker: {}", ticker);
-        
+        if (Instant.now().isBefore(stockInfoBlockedUntil)) {
+            return Optional.empty();
+        }
+
         try {
             String url = yahooFinanceBaseUrl + "/v10/finance/quoteSummary/" + ticker + 
                         "?modules=summaryDetail,defaultKeyStatistics,assetProfile";
@@ -73,18 +85,28 @@ public class YahooFinanceService {
                 .retrieve()
                 .bodyToMono(String.class)
                 .timeout(Duration.ofMillis(timeout))
-                .doOnError(error -> log.error("Error fetching stock info for {}: {}", ticker, error.getMessage()));
-            
+                ;
+
             String jsonResponse = response.block();
             if (jsonResponse == null) {
                 log.warn("No stock info response received for ticker: {}", ticker);
                 return Optional.empty();
             }
-            
+
             return parseStockInfoResponse(ticker, jsonResponse);
-            
+
+        } catch (WebClientResponseException e) {
+            int status = e.getStatusCode().value();
+            if (status == 401 || status == 403) {
+                stockInfoBlockedUntil = Instant.now().plus(STOCK_INFO_BACKOFF);
+                log.warn("Yahoo quoteSummary refused stock info ({}); pausing stock-info lookups for {}h",
+                        status, STOCK_INFO_BACKOFF.toHours());
+            } else {
+                log.warn("Yahoo stock info for {} failed: {} {}", ticker, status, e.getStatusText());
+            }
+            return Optional.empty();
         } catch (Exception e) {
-            log.error("Error fetching stock info for ticker: {}", ticker, e);
+            log.warn("Error fetching stock info for ticker {}: {}", ticker, e.toString());
             return Optional.empty();
         }
     }
