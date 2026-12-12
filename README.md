@@ -11,6 +11,7 @@ A comprehensive real-time stock market analysis platform built with Java Spring 
 - **Advanced Stock Screener**: AI-powered signal detection with confidence scoring and grading system
 - **Technical Analysis**: Comprehensive technical indicators including RSI, MACD, Bollinger Bands, and Heikin Ashi signals
 - **Interactive Dashboard**: Real-time system monitoring with glassmorphism UI design
+- **Market Radars (GoFin)**: End-of-day SMA, SIP, sell-put/call, meme and RSI radars embedded in the app, with per-ticker radar signals on Stock Analysis (see [docs/GOFIN_INTEGRATION.md](./docs/GOFIN_INTEGRATION.md))
 
 ### Key Components
 - **Java Spring Boot Backend**: Robust enterprise-grade backend with comprehensive REST APIs
@@ -48,6 +49,7 @@ A comprehensive real-time stock market analysis platform built with Java Spring 
 - **Predictions**: `/api/v1/predictions` - Technical analysis-based predictions
 - **Sentiment**: `/api/v1/sentiment-analysis` - LLM sentiment analysis
 - **Data Updates**: `/api/v1/data` - Manual data refresh triggers
+- **GoFin radars**: `/api/v1/gofin` - Radar status, refresh, per-ticker signals, embedded radar pages
 - **Trading**: `/api/v1/trading` - Alpaca paper-trading auto-trader (off by default, see `docs/PAPER_TRADING.md`)
 
 ## 🚀 Quick Start
@@ -95,6 +97,7 @@ docker-compose up --build
 4. **Predictions History** (`/predictions-history`): Historical prediction tracking
 5. **Stock Analysis** (`/analysis/:ticker`): Comprehensive individual stock analysis
 6. **Stock Details** (`/stock/:ticker`): Simple sentiment view for individual stocks
+7. **Market Radars** (`/radars`): GoFin's end-of-day radars with run status and on-demand refresh
 
 ## 🔧 Development
 

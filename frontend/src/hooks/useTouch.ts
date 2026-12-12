@@ -53,7 +53,7 @@ export const useTouch = (options: UseTouchOptions = {}) => {
   const touchStartRef = useRef<TouchList | null>(null);
   const touchStartTimeRef = useRef<number>(0);
   const lastTapTimeRef = useRef<number>(0);
-  const longPressTimerRef = useRef<number | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initialPinchDistanceRef = useRef<number>(0);
   const isPinchingRef = useRef<boolean>(false);
 
