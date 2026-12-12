@@ -52,6 +52,10 @@ pgdata/
 
 # Gradle
 .gradle/
+**/.gradle/
+
+# Claude Code agent worktrees
+.claude/worktrees/
 java-backend/build/
 
 # Backups / scratch
@@ -60,3 +64,6 @@ java-backend/build/
 
 # Local logs
 *.log
+
+# Uncompressed DB dump (commit the .gz instead)
+db/backup/stockpulse_data.sql
