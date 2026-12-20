@@ -29,6 +29,7 @@ public class TradingProperties {
     private Alpaca alpaca = new Alpaca();
     private Risk risk = new Risk();
     private Signals signals = new Signals();
+    private Strategies strategies = new Strategies();
 
     @Data
     public static class Alpaca {
@@ -41,6 +42,12 @@ public class TradingProperties {
 
         public boolean isConfigured() {
             return keyId != null && !keyId.isBlank() && secretKey != null && !secretKey.isBlank();
+        }
+
+        /** Tolerates a base URL pasted with a trailing "/v2" (the client adds the version itself). */
+        public void setBaseUrl(String baseUrl) {
+            String u = baseUrl == null ? "" : baseUrl.trim().replaceAll("/+$", "");
+            this.baseUrl = u.toLowerCase().endsWith("/v2") ? u.substring(0, u.length() - 3) : u;
         }
     }
 
@@ -76,5 +83,38 @@ public class TradingProperties {
         private int lookbackMinutes = 35;
         /** Close an open long when a BEARISH signal at/above this confidence appears. */
         private BigDecimal exitConfidence = new BigDecimal("70");
+    }
+
+    /** Paper strategies run side by side, each with its own budget (see docs/PAPER_TRADING.md). */
+    @Data
+    public static class Strategies {
+        private StrategyConfig momentum = new StrategyConfig(true, new BigDecimal("25000"), 20);
+        private StrategyConfig momentumLowvol = new StrategyConfig(true, new BigDecimal("25000"), 20);
+        private StrategyConfig swing = new StrategyConfig(true, new BigDecimal("25000"), 10);
+        /** Budgets for trade plans (conditional orders): the user's and Claude's predictions. */
+        private StrategyConfig user = new StrategyConfig(true, new BigDecimal("10000"), 0);
+        private StrategyConfig claude = new StrategyConfig(true, new BigDecimal("10000"), 0);
+        /** Monthly rebalances start at this New York time on the first trading day of each month (or the first run). */
+        private String rebalanceAfter = "10:00";
+        /** ...and stop this many minutes before the close (later days retry). */
+        private int rebalanceStopMinutesBeforeClose = 30;
+        /**
+         * Swing entries and signal/time exits are evaluated once a day between these many minutes
+         * before the close (taken from Alpaca's clock, so half days work), matching the backtest's
+         * enter-at-the-close assumption.
+         */
+        private int swingWindowStartMinutesBeforeClose = 20;
+        private int swingWindowEndMinutesBeforeClose = 4;
+    }
+
+    @Data
+    @lombok.NoArgsConstructor
+    @lombok.AllArgsConstructor
+    public static class StrategyConfig {
+        private boolean enabled = true;
+        /** Starting capital for this strategy's book, in USD. */
+        private BigDecimal budget = new BigDecimal("25000");
+        /** Number of equal-weight slots (momentum) or the max simultaneous positions (swing). */
+        private int positions = 20;
     }
 }

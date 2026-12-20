@@ -67,6 +67,27 @@ public final class AlpacaModels {
         @JsonProperty("next_close") OffsetDateTime nextClose
     ) {}
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record Snapshot(
+        @JsonProperty("latestTrade") Trade latestTrade,
+        @JsonProperty("dailyBar") Bar dailyBar,
+        @JsonProperty("prevDailyBar") Bar prevDailyBar
+    ) {
+        /** Best available current price: last trade, else today's close so far. */
+        public BigDecimal price() {
+            if (latestTrade != null && latestTrade.price() != null) return latestTrade.price();
+            return dailyBar == null ? null : dailyBar.close();
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record Trade(@JsonProperty("p") BigDecimal price, @JsonProperty("t") OffsetDateTime time) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record Bar(@JsonProperty("o") BigDecimal open, @JsonProperty("h") BigDecimal high,
+                      @JsonProperty("l") BigDecimal low, @JsonProperty("c") BigDecimal close,
+                      @JsonProperty("v") Long volume, @JsonProperty("t") OffsetDateTime time) {}
+
     /** Request body for POST /v2/orders. Null fields are omitted. */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record OrderRequest(

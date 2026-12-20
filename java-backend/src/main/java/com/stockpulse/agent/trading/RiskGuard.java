@@ -39,6 +39,24 @@ public class RiskGuard {
         this.props = props;
     }
 
+    /**
+     * Whether any order may be sent at all (exits included): enabled, no kill switch, account usable,
+     * market open. Unlike {@link #checkGlobal}, a daily-loss breach does not block exits.
+     */
+    public Decision checkCanTrade(Snapshot s) {
+        if (!props.isEnabled()) return Decision.deny("TRADING_DISABLED");
+        if (props.isKillSwitch()) return Decision.deny("KILL_SWITCH");
+        Account a = s.account();
+        if (a == null) return Decision.deny("NO_ACCOUNT");
+        if (Boolean.TRUE.equals(a.tradingBlocked()) || Boolean.TRUE.equals(a.accountBlocked())) {
+            return Decision.deny("ACCOUNT_BLOCKED");
+        }
+        if (props.getRisk().isRequireMarketOpen() && (s.clock() == null || !s.clock().isOpen())) {
+            return Decision.deny("MARKET_CLOSED");
+        }
+        return Decision.allow(BigDecimal.ZERO);
+    }
+
     /** Checks that apply to the whole trading run, independent of any one ticker. */
     public Decision checkGlobal(Snapshot s) {
         TradingProperties.Risk risk = props.getRisk();

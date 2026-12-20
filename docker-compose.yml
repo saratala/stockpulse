@@ -31,21 +31,26 @@ services:
       - APP_SESSION_SECRET=${APP_SESSION_SECRET:-}
       - APP_CORS_ORIGINS=${APP_CORS_ORIGINS:-http://localhost:3010}
       - TRADING_ENABLED=${TRADING_ENABLED:-false}
+      - TRADING_MOMENTUM_BUDGET=${TRADING_MOMENTUM_BUDGET:-25000}
+      - TRADING_MOMENTUM_LOWVOL_BUDGET=${TRADING_MOMENTUM_LOWVOL_BUDGET:-25000}
+      - TRADING_SWING_BUDGET=${TRADING_SWING_BUDGET:-25000}
+      - TRADING_USER_BUDGET=${TRADING_USER_BUDGET:-10000}
+      - TRADING_CLAUDE_BUDGET=${TRADING_CLAUDE_BUDGET:-10000}
       - ALPACA_BASE_URL=${ALPACA_BASE_URL:-https://paper-api.alpaca.markets}
-      - ALPACA_KEY_ID=${ALPACA_KEY_ID:-}
+      - ALPACA_KEY_ID=${ALPACA_KEY_ID:-${ALPACA_API_KEY:-}}
       - ALPACA_SECRET_KEY=${ALPACA_SECRET_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY}
-      - GOFIN_PUBLISH_DIR=/gofin/publish
-      - GOFIN_CONTROL_DIR=/gofin-control
-      - JAVA_OPTS=-Xmx2g -Xms1g -XX:+UseG1GC
-    volumes:
-      # GoFin radar pages (read-only) and the runner's status/export/trigger files
       - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-claude-haiku-5-5}
       - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:7b}
+      - GOFIN_PUBLISH_DIR=/gofin/publish
+      - GOFIN_CONTROL_DIR=/gofin-control
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:+UseG1GC
+    volumes:
+      # GoFin radar pages (read-only) and the runner's status/export/trigger files
       - ${GOFIN_DIR:-../GoFin}/publish:/gofin/publish:ro
       - gofin_control:/gofin-control
     depends_on:
