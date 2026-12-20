@@ -44,7 +44,10 @@ stack, so your existing data carries over. To go back to the hot-reload dev stac
 3. On the Mac: `./scripts/selfhost.sh share`. This publishes the site on your tailnet only,
    at an HTTPS address like `https://<mac-name>.<tailnet>.ts.net`. If Tailscale asks you to
    enable HTTPS certificates for your tailnet, accept.
-4. Open that address on any of your devices and sign in with `APP_PASSWORD`.
+4. Add that address to the allowed origins in `.env`, then run `./scripts/selfhost.sh up`:
+   `APP_CORS_ORIGINS=http://localhost:3010,http://127.0.0.1:3010,https://<mac-name>.<tailnet>.ts.net`
+   Without it, signing in from the Tailscale address fails with 403.
+5. Open that address on any of your devices and sign in with `APP_PASSWORD`.
 
 Your devices reach the site only while they're connected to Tailscale. To stop sharing,
 run `tailscale serve reset`.

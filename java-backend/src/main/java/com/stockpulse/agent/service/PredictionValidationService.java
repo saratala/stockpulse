@@ -30,8 +30,10 @@ public class PredictionValidationService {
      * Validate all expired predictions that haven't been validated yet.
      * Runs every 15 minutes to check for predictions whose timeframe has elapsed.
      */
+    // Deliberately not @Transactional: one transaction over ~10k predictions kept every loaded
+    // entity in the session, and Hibernate re-dirty-checked all of them before each query.
+    // That made the run quadratic (hours of CPU) and starved every other @Scheduled job.
     @Scheduled(fixedRate = 900000) // 15 minutes
-    @Transactional
     public void validateExpiredPredictions() {
         log.info("Starting prediction validation job...");
 
@@ -95,10 +97,8 @@ public class PredictionValidationService {
         };
 
         // Check if already validated
-        boolean alreadyValidated = validationRepository.findByTickerAndTimeframeOrderByValidationTimestampDesc(
-                prediction.getTicker(), timeframe)
-                .stream()
-                .anyMatch(v -> v.getPredictionTimestamp().equals(prediction.getTimestamp()));
+        boolean alreadyValidated = validationRepository.existsByTickerAndTimeframeAndPredictionTimestamp(
+                prediction.getTicker(), timeframe, prediction.getTimestamp());
 
         if (alreadyValidated) {
             return false;
@@ -182,11 +182,8 @@ public class PredictionValidationService {
         for (String timeframe : Arrays.asList("1h", "1d", "1w")) {
             // Get validations from yesterday for this timeframe
             List<PredictionValidation> validations = validationRepository
-                    .findByTimeframeOrderByValidationTimestampDesc(timeframe)
-                    .stream()
-                    .filter(v -> v.getValidationTimestamp().isAfter(startOfYesterday) &&
-                                v.getValidationTimestamp().isBefore(endOfYesterday))
-                    .collect(Collectors.toList());
+                    .findByTimeframeAndValidationTimestampGreaterThanEqualAndValidationTimestampLessThan(
+                            timeframe, startOfYesterday, endOfYesterday);
 
             if (validations.isEmpty()) {
                 continue;

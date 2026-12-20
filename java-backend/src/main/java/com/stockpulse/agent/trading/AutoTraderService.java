@@ -1,44 +1,53 @@
 package com.stockpulse.agent.trading;
 
-import com.stockpulse.agent.model.SignalPrediction;
-import com.stockpulse.agent.repository.SignalPredictionRepository;
+import com.stockpulse.agent.marketdata.DailyBarService;
+import com.stockpulse.agent.signals.Indicators;
+import com.stockpulse.agent.signals.Indicators.Series;
 import com.stockpulse.agent.trading.alpaca.AlpacaClient;
 import com.stockpulse.agent.trading.alpaca.AlpacaModels.*;
+import com.stockpulse.agent.trading.alpaca.AlpacaModels.Clock;
+import com.stockpulse.agent.trading.strategy.*;
+import com.stockpulse.agent.trading.strategy.StrategyRules.Strategy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.time.LocalDateTime;
-import java.time.OffsetDateTime;
+import java.time.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 /**
- * Turns StockPulse signals into broker orders, gated by {@link RiskGuard}.
+ * Runs the paper strategies side by side on one Alpaca account, gated by {@link RiskGuard}.
  *
- * One run:
- *   1. Snapshot account / clock / positions from Alpaca.
- *   2. Global gate (disabled? kill switch? market closed? daily loss hit?) — bail early.
- *   3. EXITS first: any open long whose latest signal is BEARISH at/above exit confidence is closed.
- *   4. ENTRIES: best BULLISH signal per ticker in the lookback window, highest confidence first,
- *      each passed through the per-entry risk gate and submitted as a bracket market order.
- *
- * Every decision — taken or skipped — is written to trade_executions.
+ * Every cycle (default every 5 minutes):
+ *   1. Pick up fills of earlier orders.
+ *   2. Bail unless trading is allowed (enabled, no kill switch, account usable, market open).
+ *   3. SWING stops: close any swing position trading at or below its stop.
+ *   4. MOMENTUM / MOMENTUM_LOWVOL: once a month (first eligible run of the month, or the first run
+ *      ever), sell names that left the top N and buy the new ones at an equal-weight slot.
+ *   5. SWING, once a day shortly before the close: signal/time exits, then new oversold-dip entries.
+ * A daily-loss breach blocks new entries but never exits. Every order and skip is logged to
+ * trade_executions with its strategy.
  */
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class AutoTraderService {
 
+    static final ZoneId NY = ZoneId.of("America/New_York");
+
     private final TradingProperties props;
     private final AlpacaClient alpaca;
     private final RiskGuard riskGuard;
-    private final SignalPredictionRepository signalRepo;
-    private final TradeExecutionRepository executionRepo;
+    private final StrategyBook book;
+    private final TradePlanService plans;
+    private final DailyBarService bars;
+    private final JdbcTemplate jdbc;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile LocalDateTime lastRunAt;
@@ -62,6 +71,12 @@ public class AutoTraderService {
             lastRunAt = LocalDateTime.now();
             lastRunSummary = r.message();
             return r;
+        } catch (Exception e) {
+            log.error("Trading run failed", e);
+            book.record(null, TradeExecution.Action.ERROR, "*", null, null, null, null, null, "RUN_FAILED: " + e.getMessage());
+            lastRunAt = LocalDateTime.now();
+            lastRunSummary = "Run failed: " + e.getMessage();
+            return new RunResult(false, lastRunSummary, 0, 0, 0);
         } finally {
             running.set(false);
         }
@@ -71,134 +86,232 @@ public class AutoTraderService {
         if (!alpaca.isConfigured()) {
             return new RunResult(false, "Alpaca not configured", 0, 0, 0);
         }
+        RiskGuard.Snapshot snap = snapshot();
+        book.reconcile();
 
-        RiskGuard.Snapshot snap;
-        try {
-            snap = snapshot();
-        } catch (Exception e) {
-            log.error("Could not snapshot broker state", e);
-            record(TradeExecution.Action.ERROR, "*", null, null, null, null, "SNAPSHOT_FAILED: " + e.getMessage());
-            return new RunResult(false, "Broker snapshot failed: " + e.getMessage(), 0, 0, 0);
+        RiskGuard.Decision can = riskGuard.checkCanTrade(snap);
+        if (!can.allowed()) {
+            return new RunResult(true, "Skipped: " + can.reason(), 0, 0, 0);
         }
-
         RiskGuard.Decision global = riskGuard.checkGlobal(snap);
-        if (!global.allowed()) {
-            log.info("Auto-trader run skipped: {}", global.reason());
-            return new RunResult(true, "Skipped: " + global.reason(), 0, 0, 0);
+        boolean entriesOk = global.allowed();
+        ZonedDateTime now = ZonedDateTime.now(NY);
+        ZonedDateTime close = snap.clock().nextClose() == null ? now.with(LocalTime.of(16, 0))
+            : snap.clock().nextClose().atZoneSameInstant(NY);
+        Map<String, Position> broker = brokerPositions(snap);
+        Counts n = new Counts();
+        List<String> notes = new ArrayList<>();
+        if (!entriesOk) notes.add("entries blocked: " + global.reason());
+
+        if (book.config(Strategy.SWING).isEnabled()) {
+            swingStops(broker, n);
         }
-
-        LocalDateTime since = LocalDateTime.now().minusMinutes(props.getSignals().getLookbackMinutes());
-        List<SignalPrediction> recent = signalRepo.findRecentSignalPredictions(since);
-
-        // Latest signal per ticker wins.
-        Map<String, SignalPrediction> latestByTicker = new LinkedHashMap<>();
-        for (SignalPrediction sp : recent) { // already ordered timestamp DESC
-            latestByTicker.putIfAbsent(sp.getTicker().toUpperCase(), sp);
-        }
-
-        int exits = handleExits(snap, latestByTicker);
-
-        // Re-snapshot positions after exits so entry gating sees the freed slots.
-        if (exits > 0) {
-            try {
-                snap = snapshot();
-            } catch (Exception e) {
-                log.warn("Re-snapshot after exits failed; skipping entries this run", e);
-                return new RunResult(true, "Exits=" + exits + ", entries skipped (re-snapshot failed)", exits, 0, 0);
-            }
-        }
-
-        int[] entrySkip = handleEntries(snap, latestByTicker);
-        String msg = String.format("exits=%d entries=%d skipped=%d", exits, entrySkip[0], entrySkip[1]);
-        log.info("Auto-trader run complete: {}", msg);
-        return new RunResult(true, msg, exits, entrySkip[0], entrySkip[1]);
-    }
-
-    private int handleExits(RiskGuard.Snapshot snap, Map<String, SignalPrediction> latest) {
-        int exits = 0;
-        BigDecimal exitConf = props.getSignals().getExitConfidence();
-        for (Position p : snap.positions()) {
-            SignalPrediction sp = latest.get(p.symbol().toUpperCase());
-            if (sp == null || sp.getSignalType() != SignalPrediction.SignalType.BEARISH) continue;
-            if (sp.getConfidence() == null || sp.getConfidence().compareTo(exitConf) < 0) continue;
-            if (executionRepo.existsBySignalPredictionId(sp.getId())) continue; // already acted on
-
-            try {
-                Order o = alpaca.closePosition(p.symbol());
-                record(TradeExecution.Action.EXIT, p.symbol(), "sell", sp, p.marketValue(), p.currentPrice(),
-                    "BEARISH signal conf=" + sp.getConfidence(), o);
-                exits++;
-            } catch (Exception e) {
-                log.error("Exit failed for {}", p.symbol(), e);
-                record(TradeExecution.Action.ERROR, p.symbol(), "sell", sp, null, null, "EXIT_FAILED: " + e.getMessage());
-            }
-        }
-        return exits;
-    }
-
-    /** @return {entries, skipped} */
-    private int[] handleEntries(RiskGuard.Snapshot snap, Map<String, SignalPrediction> latest) {
-        int entries = 0, skipped = 0;
-
-        List<SignalPrediction> candidates = latest.values().stream()
-            .filter(sp -> sp.getSignalType() == SignalPrediction.SignalType.BULLISH)
-            .filter(sp -> !executionRepo.existsBySignalPredictionId(sp.getId()))
-            .sorted(Comparator.comparing(SignalPrediction::getConfidence,
-                Comparator.nullsLast(Comparator.<BigDecimal>reverseOrder())))
-            .collect(Collectors.toList());
-
-        List<Position> livePositions = new ArrayList<>(snap.positions());
-        for (SignalPrediction sp : candidates) {
-            RiskGuard.Snapshot view = new RiskGuard.Snapshot(snap.account(), snap.clock(), livePositions, snap.now());
-            RiskGuard.Decision d = riskGuard.checkEntry(view, sp.getTicker(), sp.getConfidence(), sp.getScreeningScore());
-            if (!d.allowed()) {
-                // Global denials (e.g. MAX_OPEN_POSITIONS) end the run; per-ticker ones just skip.
-                record(TradeExecution.Action.SKIPPED, sp.getTicker(), null, sp, null, sp.getCurrentPrice(), d.reason());
-                skipped++;
-                if (d.reason().startsWith("MAX_OPEN_POSITIONS") || d.reason().startsWith("INSUFFICIENT")
-                    || d.reason().startsWith("TOO_CLOSE")) {
-                    break;
-                }
+        int[] planCounts = plans.process(broker, entriesOk);
+        n.entries += planCounts[0];
+        n.exits += planCounts[1];
+        TradingProperties.Strategies cfg = props.getStrategies();
+        LocalTime after = LocalTime.parse(cfg.getRebalanceAfter());
+        boolean rebalanceWindow = !now.toLocalTime().isBefore(after)
+            && now.isBefore(close.minusMinutes(cfg.getRebalanceStopMinutesBeforeClose()));
+        for (Strategy s : List.of(Strategy.MOMENTUM, Strategy.MOMENTUM_LOWVOL)) {
+            if (!book.config(s).isEnabled() || !rebalanceWindow || !entriesOk) continue;
+            StrategyState st = book.state(s);
+            LocalDate last = st.getLastRebalanceDate();
+            boolean due = last == null || YearMonth.from(last).isBefore(YearMonth.from(now.toLocalDate()));
+            if (!due) continue;
+            if (book.hasPending(s)) {
+                notes.add(s + " waiting for pending orders");
                 continue;
             }
-
-            try {
-                Order o = submitBracketBuy(sp, d.notional());
-                record(TradeExecution.Action.ENTRY, sp.getTicker(), "buy", sp, d.notional(), sp.getCurrentPrice(),
-                    "BULLISH conf=" + sp.getConfidence() + " score=" + sp.getScreeningScore(), o);
-                // Pretend the position exists so subsequent gating in this run counts it.
-                livePositions.add(new Position(sp.getTicker(), BigDecimal.ZERO, "long", sp.getCurrentPrice(),
-                    sp.getCurrentPrice(), d.notional(), BigDecimal.ZERO, BigDecimal.ZERO));
-                entries++;
-            } catch (Exception e) {
-                log.error("Entry failed for {}", sp.getTicker(), e);
-                record(TradeExecution.Action.ERROR, sp.getTicker(), "buy", sp, d.notional(), sp.getCurrentPrice(),
-                    "ENTRY_FAILED: " + e.getMessage());
+            rebalance(s, broker, n);
+            notes.add(s + " rebalanced");
+        }
+        if (book.config(Strategy.SWING).isEnabled()) {
+            boolean inWindow = !now.isBefore(close.minusMinutes(cfg.getSwingWindowStartMinutesBeforeClose()))
+                && now.isBefore(close.minusMinutes(cfg.getSwingWindowEndMinutesBeforeClose()));
+            StrategyState st = book.state(Strategy.SWING);
+            if (inWindow && !now.toLocalDate().equals(st.getLastSwingDate())) {
+                swingDaily(broker, entriesOk, n);
+                notes.add("SWING evaluated");
             }
         }
-        return new int[]{entries, skipped};
+        String msg = String.format("exits=%d entries=%d skipped=%d%s", n.exits, n.entries, n.skipped,
+            notes.isEmpty() ? "" : " (" + String.join("; ", notes) + ")");
+        log.info("Auto-trader run complete: {}", msg);
+        return new RunResult(true, msg, n.exits, n.entries, n.skipped);
     }
 
-    private Order submitBracketBuy(SignalPrediction sp, BigDecimal notional) {
-        TradingProperties.Risk risk = props.getRisk();
-        BigDecimal ref = sp.getCurrentPrice();
-        // Bracket orders need a qty, not notional, so derive whole shares from the reference price.
-        BigDecimal qty = notional.divide(ref, 0, RoundingMode.DOWN);
-        if (qty.signum() <= 0) {
-            // Price too high for the notional cap: fall back to a plain notional market buy (no bracket).
-            return alpaca.submitOrder(new OrderRequest(sp.getTicker(), null, notional.toPlainString(),
-                "buy", "market", "day", null, clientId(sp), null, null));
+    private static final class Counts {
+        int exits, entries, skipped;
+    }
+
+    // ---- strategies -----------------------------------------------------------------------------
+
+    private void swingStops(Map<String, Position> broker, Counts n) {
+        for (StrategyPosition p : book.live(Strategy.SWING)) {
+            if (p.getStatus() != StrategyPosition.Status.OPEN || p.getStopPrice() == null) continue;
+            Position bp = broker.get(p.getTicker());
+            BigDecimal px = bp == null ? null : bp.currentPrice();
+            if (px != null && px.compareTo(p.getStopPrice()) <= 0
+                && book.sell(p, "STOP " + px + " <= " + p.getStopPrice(), px, broker)) {
+                n.exits++;
+            }
         }
-        BigDecimal tp = ref.multiply(BigDecimal.ONE.add(risk.getTakeProfitPct())).setScale(2, RoundingMode.HALF_UP);
-        BigDecimal sl = ref.multiply(BigDecimal.ONE.subtract(risk.getStopLossPct())).setScale(2, RoundingMode.HALF_UP);
-        return alpaca.submitOrder(new OrderRequest(sp.getTicker(), qty.toPlainString(), null,
-            "buy", "market", "day", "bracket", clientId(sp),
-            new OrderRequest.TakeProfit(tp.toPlainString()),
-            new OrderRequest.StopLoss(sl.toPlainString())));
     }
 
-    private String clientId(SignalPrediction sp) {
-        return "sp-" + sp.getId() + "-" + Long.toHexString(System.currentTimeMillis());
+    private void rebalance(Strategy s, Map<String, Position> broker, Counts n) {
+        int slots = book.config(s).getPositions();
+        Map<String, Series> universe = universeSeries();
+        List<String> target = s == Strategy.MOMENTUM
+            ? StrategyRules.selectMomentum(universe, slots)
+            : StrategyRules.selectMomentumLowVol(universe, slots);
+        if (target.size() < slots / 2) {
+            book.record(s, TradeExecution.Action.SKIPPED, "*", null, null, null, null, null,
+                "REBALANCE_SKIPPED: only " + target.size() + " eligible names (daily bars missing? run a 2y backfill)");
+            return;
+        }
+        List<StrategyPosition> held = book.live(s);
+        Set<String> heldTickers = held.stream().map(StrategyPosition::getTicker).collect(Collectors.toSet());
+        Set<String> symbols = new HashSet<>(target);
+        symbols.addAll(heldTickers);
+        symbols.add("SPY");
+        Map<String, BigDecimal> prices = prices(symbols);
+
+        BigDecimal value = book.value(s, prices);
+        BigDecimal slot = value.divide(BigDecimal.valueOf(slots), 2, RoundingMode.DOWN);
+        BigDecimal cash = book.cash(s);
+        for (StrategyPosition p : held) {
+            if (!target.contains(p.getTicker()) && book.sell(p, "REBALANCE: left top " + slots, prices.get(p.getTicker()), broker)) {
+                cash = cash.add(StrategyBookHelper.mv(p, prices));
+                n.exits++;
+            }
+        }
+        List<String> buys = target.stream().filter(t -> !heldTickers.contains(t)).collect(Collectors.toList());
+        for (int i = 0; i < buys.size(); i++) {
+            String t = buys.get(i);
+            BigDecimal px = prices.get(t);
+            if (px == null) {
+                book.record(s, TradeExecution.Action.SKIPPED, t, "buy", null, null, null, null, "NO_PRICE");
+                n.skipped++;
+                continue;
+            }
+            BigDecimal notional = slot.min(cash.divide(BigDecimal.valueOf(buys.size() - i), 2, RoundingMode.DOWN));
+            if (notional.compareTo(BigDecimal.ONE) < 0) {
+                book.record(s, TradeExecution.Action.SKIPPED, t, "buy", notional, px, null, null, "NO_CASH");
+                n.skipped++;
+                continue;
+            }
+            Series ser = universe.get(t);
+            double mom = Indicators.momentum12_1(ser.close(), ser.last());
+            String why = String.format("REBALANCE: rank %d of top %d, 12-1 momentum %+.1f%%", target.indexOf(t) + 1, slots, mom * 100);
+            if (book.buy(s, t, notional, px, null, why).isPresent()) {
+                cash = cash.subtract(notional);
+                n.entries++;
+            }
+        }
+        StrategyState st = book.state(s);
+        st.setLastRebalanceDate(LocalDate.now(NY));
+        startBenchmark(st, prices.get("SPY"));
+        book.save(st);
+    }
+
+    private void swingDaily(Map<String, Position> broker, boolean entriesOk, Counts n) {
+        Strategy s = Strategy.SWING;
+        Map<String, Series> universe = universeSeries();
+        Set<String> symbols = new HashSet<>(universe.keySet());
+        symbols.add("SPY");
+        Map<String, Snapshot> snaps = alpaca.getSnapshots(symbols);
+        Map<String, BigDecimal> prices = new HashMap<>();
+        snaps.forEach((k, v) -> { if (v.price() != null) prices.put(k, v.price()); });
+
+        // Exits first.
+        for (StrategyPosition p : book.live(s)) {
+            if (p.getStatus() != StrategyPosition.Status.OPEN) continue;
+            BigDecimal px = prices.get(p.getTicker());
+            if (px == null) continue;
+            Series ser = live(p.getTicker(), px, snaps.get(p.getTicker()));
+            int held = (int) Arrays.stream(ser.dates()).filter(d -> p.getEntryDate() != null && d.isAfter(p.getEntryDate())).count();
+            double stop = p.getStopPrice() == null ? 0 : p.getStopPrice().doubleValue();
+            Optional<StrategyRules.ExitReason> exit = StrategyRules.swingExit(ser, px.doubleValue(), stop, held);
+            if (exit.isPresent() && book.sell(p, "SWING_" + exit.get() + " after " + held + "d", px, broker)) {
+                n.exits++;
+            }
+        }
+
+        StrategyState st = book.state(s);
+        if (entriesOk) {
+            BigDecimal spyPx = prices.get("SPY");
+            boolean regime = spyPx != null && StrategyRules.bullRegime(live("SPY", spyPx, snaps.get("SPY")));
+            Set<String> held = book.live(s).stream().map(StrategyPosition::getTicker).collect(Collectors.toSet());
+            int slots = book.config(s).getPositions();
+            int free = slots - held.size();
+            if (!regime) {
+                book.record(s, TradeExecution.Action.SKIPPED, "*", null, null, spyPx, null, null,
+                    "NO_ENTRIES: SPY below its 200-day average");
+            } else if (free > 0) {
+                List<StrategyRules.SwingEntry> cands = new ArrayList<>();
+                for (Map.Entry<String, Series> e : universe.entrySet()) {
+                    BigDecimal px = prices.get(e.getKey());
+                    if (px == null || held.contains(e.getKey())) continue;
+                    StrategyRules.swingEntry(e.getKey(), live(e.getKey(), px, snaps.get(e.getKey())), true).ifPresent(cands::add);
+                }
+                cands.sort(StrategyRules.swingPriority());
+                BigDecimal cash = book.cash(s);
+                BigDecimal slot = book.value(s, prices).divide(BigDecimal.valueOf(slots), 2, RoundingMode.DOWN);
+                for (StrategyRules.SwingEntry c : cands.subList(0, Math.min(free, cands.size()))) {
+                    BigDecimal notional = slot.min(cash);
+                    if (notional.compareTo(BigDecimal.ONE) < 0) break;
+                    String why = String.format("SWING_ENTRY: RSI(2) %.1f, above 200-day average, stop %.2f (3 ATR)", c.rsi2(), c.stop());
+                    if (book.buy(s, c.ticker(), notional, BigDecimal.valueOf(c.price()),
+                        BigDecimal.valueOf(c.stop()).setScale(4, RoundingMode.HALF_UP), why).isPresent()) {
+                        cash = cash.subtract(notional);
+                        n.entries++;
+                    }
+                }
+                if (cands.size() > free) {
+                    n.skipped += cands.size() - free;
+                }
+            }
+            startBenchmark(st, spyPx);
+        }
+        st.setLastSwingDate(LocalDate.now(NY));
+        book.save(st);
+    }
+
+    private Series live(String ticker, BigDecimal price, Snapshot snap) {
+        long vol = snap != null && snap.dailyBar() != null && snap.dailyBar().volume() != null ? snap.dailyBar().volume() : 0;
+        return bars.seriesWithLivePrice(ticker, price.doubleValue(), vol);
+    }
+
+    private void startBenchmark(StrategyState st, BigDecimal spy) {
+        if (st.getStartedAt() == null) {
+            st.setStartedAt(LocalDateTime.now());
+            st.setSpyStartPrice(spy);
+        }
+    }
+
+    /** Stocks only (ETFs, including the leveraged ones, are excluded), with their completed daily bars. */
+    Map<String, Series> universeSeries() {
+        List<String> tickers = jdbc.queryForList(
+            "SELECT ticker FROM stocks WHERE COALESCE(sector, '') <> 'ETF' AND ticker <> 'SPY' ORDER BY ticker", String.class);
+        Map<String, Series> m = new LinkedHashMap<>();
+        for (String t : tickers) {
+            Series s = bars.completedSeries(t);
+            if (s.size() > 0) m.put(t, s);
+        }
+        return m;
+    }
+
+    private Map<String, BigDecimal> prices(Collection<String> symbols) {
+        Map<String, BigDecimal> out = new HashMap<>();
+        alpaca.getSnapshots(symbols).forEach((k, v) -> { if (v.price() != null) out.put(k, v.price()); });
+        return out;
+    }
+
+    private static Map<String, Position> brokerPositions(RiskGuard.Snapshot snap) {
+        Map<String, Position> m = new HashMap<>();
+        if (snap.positions() != null) snap.positions().forEach(p -> m.put(p.symbol().toUpperCase(), p));
+        return m;
     }
 
     private RiskGuard.Snapshot snapshot() {
@@ -206,42 +319,6 @@ public class AutoTraderService {
         Clock c = alpaca.getClock();
         List<Position> p = alpaca.getPositions();
         return new RiskGuard.Snapshot(a, c, p, OffsetDateTime.now());
-    }
-
-    // ---- audit --------------------------------------------------------------
-
-    private void record(TradeExecution.Action action, String ticker, String side, SignalPrediction sp,
-                        BigDecimal notional, BigDecimal refPrice, String reason) {
-        record(action, ticker, side, sp, notional, refPrice, reason, null);
-    }
-
-    private void record(TradeExecution.Action action, String ticker, String side, SignalPrediction sp,
-                        BigDecimal notional, BigDecimal refPrice, String reason, Order order) {
-        TradingProperties.Risk risk = props.getRisk();
-        BigDecimal tp = null, sl = null;
-        if (action == TradeExecution.Action.ENTRY && refPrice != null) {
-            tp = refPrice.multiply(BigDecimal.ONE.add(risk.getTakeProfitPct())).setScale(4, RoundingMode.HALF_UP);
-            sl = refPrice.multiply(BigDecimal.ONE.subtract(risk.getStopLossPct())).setScale(4, RoundingMode.HALF_UP);
-        }
-        try {
-            executionRepo.save(TradeExecution.builder()
-                .ticker(ticker)
-                .action(action)
-                .side(side)
-                .signalPredictionId(sp == null ? null : sp.getId())
-                .signalConfidence(sp == null ? null : sp.getConfidence())
-                .notional(notional)
-                .referencePrice(refPrice)
-                .takeProfitPrice(tp)
-                .stopLossPrice(sl)
-                .brokerOrderId(order == null ? null : order.id())
-                .clientOrderId(order == null ? null : order.clientOrderId())
-                .reason(reason)
-                .mode(mode())
-                .build());
-        } catch (Exception e) {
-            log.error("Failed to record trade execution for {}: {}", ticker, reason, e);
-        }
     }
 
     public String mode() {
@@ -261,4 +338,12 @@ public class AutoTraderService {
     }
 
     public record RunResult(boolean ok, String message, int exits, int entries, int skipped) {}
+
+    /** Small helper so the rebalance can add expected sale proceeds back to cash. */
+    static final class StrategyBookHelper {
+        static BigDecimal mv(StrategyPosition p, Map<String, BigDecimal> prices) {
+            BigDecimal px = prices.getOrDefault(p.getTicker(), p.getEntryPrice());
+            return p.getQty() == null || px == null ? BigDecimal.ZERO : p.getQty().multiply(px);
+        }
+    }
 }

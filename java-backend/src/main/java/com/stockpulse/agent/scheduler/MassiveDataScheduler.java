@@ -46,7 +46,9 @@ public class MassiveDataScheduler {
      * Fetch intraday data during market hours (9:30 AM - 4:00 PM ET, Mon-Fri).
      * Runs every 15 minutes.
      */
-    @Scheduled(cron = "${app.massivedata.scheduler.cron:0 */15 9-16 * * MON-FRI}", zone = "America/New_York")
+    // Note: the current Massive plan has no same-day data (403 NOT_AUTHORIZED); each day's bars
+    // arrive the next day through HistoricalDataFetcherScheduler.
+        @Scheduled(cron = "${app.massivedata.scheduler.cron:0 */15 9-16 * * MON-FRI}", zone = "America/New_York")
     public void fetchIntradayData() {
         if (!enabled || !schedulerEnabled) {
             log.debug("Massive Data scheduler is disabled");

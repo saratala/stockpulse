@@ -34,6 +34,8 @@ public class TradingController {
     private final AlpacaClient alpaca;
     private final AutoTraderService trader;
     private final TradeExecutionRepository executionRepo;
+    private final com.stockpulse.agent.trading.strategy.StrategyBook book;
+    private final com.stockpulse.agent.trading.strategy.TradePlanService plans;
 
     @GetMapping("/status")
     public Map<String, Object> status() {
@@ -47,7 +49,7 @@ public class TradingController {
         m.put("lastRunSummary", trader.getLastRunSummary());
         m.put("cron", props.getCron());
         m.put("risk", props.getRisk());
-        m.put("signals", props.getSignals());
+        m.put("strategies", props.getStrategies());
         if (alpaca.isConfigured()) {
             try {
                 Clock c = alpaca.getClock();
@@ -85,6 +87,64 @@ public class TradingController {
         return ticker == null ? executionRepo.findRecent(page) : executionRepo.findByTicker(ticker.toUpperCase(), page);
     }
 
+    /** Trade plans (conditional orders) for the USER and CLAUDE books, newest first. */
+    @GetMapping("/plans")
+    public List<com.stockpulse.agent.trading.strategy.TradePlan> listPlans() {
+        return plans.list();
+    }
+
+    /**
+     * Creates a plan, e.g. {"strategy":"USER","symbol":"SNDU","triggerSymbol":"SNDK","trigger":"ABOVE",
+     * "triggerPrice":98.40,"stopPrice":88,"targetPrice":106,"notional":2000,"expiresAt":"2026-12-24T12:45:00-05:00"}.
+     * Levels are on the trigger symbol; for an inverse trade put the target below the stop.
+     */
+    @PostMapping("/plans")
+    public ResponseEntity<?> createPlan(@RequestBody com.stockpulse.agent.trading.strategy.TradePlanService.PlanRequest req) {
+        try {
+            return ResponseEntity.ok(plans.create(req));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    /** Cancels a waiting plan; for an active plan, closes its position on the next run. */
+    @DeleteMapping("/plans/{id}")
+    public ResponseEntity<?> cancelPlan(@PathVariable long id) {
+        try {
+            return ResponseEntity.ok(plans.cancel(id));
+        } catch (java.util.NoSuchElementException e) {
+            return ResponseEntity.notFound().build();
+        }
+    }
+
+    /** Side-by-side scoreboard of the paper strategies, with SPY over the same period. */
+    @GetMapping("/strategies")
+    public List<Map<String, Object>> strategies() {
+        Map<String, java.math.BigDecimal> prices = livePrices();
+        List<Map<String, Object>> out = new java.util.ArrayList<>();
+        for (com.stockpulse.agent.trading.strategy.StrategyRules.Strategy s
+                : com.stockpulse.agent.trading.strategy.StrategyRules.Strategy.values()) {
+            out.add(book.summary(s, prices));
+        }
+        return out;
+    }
+
+    private Map<String, java.math.BigDecimal> livePrices() {
+        Map<String, java.math.BigDecimal> prices = new java.util.HashMap<>();
+        if (!alpaca.isConfigured()) return prices;
+        try {
+            java.util.Set<String> symbols = new java.util.HashSet<>(List.of("SPY"));
+            for (com.stockpulse.agent.trading.strategy.StrategyRules.Strategy s
+                    : com.stockpulse.agent.trading.strategy.StrategyRules.Strategy.values()) {
+                book.live(s).forEach(p -> symbols.add(p.getTicker()));
+            }
+            alpaca.getSnapshots(symbols).forEach((k, v) -> { if (v.price() != null) prices.put(k, v.price()); });
+        } catch (Exception e) {
+            log.warn("Price snapshot for strategy summary failed: {}", e.getMessage());
+        }
+        return prices;
+    }
+
     /** Runs one trading cycle now, regardless of the cron. Still subject to every risk gate. */
     @PostMapping("/run")
     public ResponseEntity<AutoTraderService.RunResult> run() {
@@ -105,8 +165,10 @@ public class TradingController {
         m.put("killSwitch", engage);
         if (engage && liquidate) {
             try {
+                Map<String, java.math.BigDecimal> prices = livePrices();
                 alpaca.closeAllPositions();
                 m.put("liquidated", true);
+                m.put("bookPositionsClosed", book.closeExternally(java.util.Optional.empty(), prices, "LIQUIDATED"));
             } catch (Exception e) {
                 log.error("Liquidation failed", e);
                 m.put("liquidated", false);
@@ -116,9 +178,16 @@ public class TradingController {
         return m;
     }
 
+    /** Closes the whole account position in {@code symbol} and closes it in every strategy's book. */
     @PostMapping("/close/{symbol}")
     public ResponseEntity<?> close(@PathVariable String symbol) {
-        return broker(() -> alpaca.closePosition(symbol.toUpperCase()));
+        String sym = symbol.toUpperCase();
+        Map<String, java.math.BigDecimal> prices = livePrices();
+        ResponseEntity<?> r = broker(() -> alpaca.closePosition(sym));
+        if (r.getStatusCode().is2xxSuccessful()) {
+            book.closeExternally(java.util.Optional.of(sym), prices, "MANUAL_CLOSE");
+        }
+        return r;
     }
 
     private ResponseEntity<?> broker(java.util.function.Supplier<?> call) {

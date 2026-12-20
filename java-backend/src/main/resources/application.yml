@@ -1,4 +1,10 @@
 spring:
+  task:
+    scheduling:
+      pool:
+        # Spring's default is ONE thread shared by every @Scheduled job: a single slow job
+        # (e.g. prediction validation) silently stopped price, intraday and screening runs.
+        size: ${SCHEDULER_POOL_SIZE:4}
   application:
     name: stockpulse-agent
   
@@ -232,15 +238,21 @@ app:
   # LLM Configuration
   llm:
     enabled: true
-    provider: openai # options: openai, anthropic, fallback
+    provider: ${LLM_PROVIDER:openai} # options: openai, anthropic, ollama
+    # Concurrent LLM calls per batch; a local Ollama model serves about one at a time
+    max-parallel-requests: ${LLM_MAX_PARALLEL:2}
+    ollama:
+      base-url: ${OLLAMA_BASE_URL:http://host.docker.internal:11434}
+      model: ${OLLAMA_MODEL:qwen2.5:7b}
+      timeout-seconds: 120
     openai:
       api-key: ${OPENAI_API_KEY:}
-      model: gpt-3.5-turbo
+      model: ${OPENAI_MODEL:gpt-4o-mini}
       max-tokens: 150
       temperature: 0.1
     anthropic:
       api-key: ${ANTHROPIC_API_KEY:}
-      model: claude-3-haiku-20240307
+      model: ${ANTHROPIC_MODEL:claude-haiku-5-5}
       max-tokens: 150
     
     # Sentiment analysis configuration
@@ -275,6 +287,28 @@ app:
       min-screening-score: 70
       lookback-minutes: 35
       exit-confidence: 70
+    # Paper strategies run side by side, each with its own book (docs/PAPER_TRADING.md)
+    strategies:
+      momentum:
+        enabled: ${TRADING_MOMENTUM_ENABLED:true}
+        budget: ${TRADING_MOMENTUM_BUDGET:25000}
+        positions: 20
+      momentum-lowvol:
+        enabled: ${TRADING_MOMENTUM_LOWVOL_ENABLED:true}
+        budget: ${TRADING_MOMENTUM_LOWVOL_BUDGET:25000}
+        positions: 20
+      swing:
+        enabled: ${TRADING_SWING_ENABLED:true}
+        budget: ${TRADING_SWING_BUDGET:25000}
+        positions: 10
+      user:
+        budget: ${TRADING_USER_BUDGET:10000}
+      claude:
+        budget: ${TRADING_CLAUDE_BUDGET:10000}
+      rebalance-after: "10:00"
+      rebalance-stop-minutes-before-close: 30
+      swing-window-start-minutes-before-close: 20
+      swing-window-end-minutes-before-close: 4
 
 ---
 spring:

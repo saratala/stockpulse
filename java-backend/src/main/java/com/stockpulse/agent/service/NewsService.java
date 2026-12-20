@@ -30,6 +30,7 @@ public class NewsService {
     private final NewsArticleRepository newsArticleRepository;
     private final WebClient.Builder webClientBuilder;
     private final ObjectMapper objectMapper;
+    private final FinnhubRateLimiter finnhubRateLimiter;
     
     @Value("${app.news.api.alpha-vantage.key:}")
     private String alphaVantageApiKey;
@@ -148,10 +149,16 @@ public class NewsService {
         try {
             LocalDateTime from = LocalDateTime.now().minusDays(7);
             LocalDateTime to = LocalDateTime.now();
-            
+
+            // Shares the Finnhub quota with stock-info lookups; wait up to a minute for room.
+            if (!finnhubRateLimiter.acquire(1, java.time.Duration.ofMinutes(1))) {
+                log.warn("Finnhub quota busy; skipping news for {} this cycle", ticker);
+                return new ArrayList<>();
+            }
+
             String url = String.format(
                 "https://finnhub.io/api/v1/company-news?symbol=%s&from=%s&to=%s&token=%s",
-                ticker,
+                ticker.replace('-', '.'),  // Finnhub writes class shares as BRK.B
                 from.format(DateTimeFormatter.ISO_LOCAL_DATE),
                 to.format(DateTimeFormatter.ISO_LOCAL_DATE),
                 finnhubApiKey
@@ -592,20 +599,21 @@ public class NewsService {
     }
     
     private void saveNewsArticles(List<NewsArticle> articles) {
-        try {
-            for (NewsArticle article : articles) {
-                // Check if article already exists
-                boolean exists = newsArticleRepository.existsByTitleAndUrl(
-                    article.getTitle(), 
-                    article.getUrl()
-                );
-                
-                if (!exists) {
+        // One article can be about several stocks, so it's unique per (ticker, url). Save each
+        // on its own: a single failure used to abort the loop and drop the rest of the ticker's news.
+        int failed = 0;
+        for (NewsArticle article : articles) {
+            try {
+                if (!newsArticleRepository.existsByTickerAndUrl(article.getTicker(), article.getUrl())) {
                     newsArticleRepository.save(article);
                 }
+            } catch (Exception e) {
+                failed++;
+                log.debug("Could not save article '{}' for {}: {}", article.getTitle(), article.getTicker(), e.getMessage());
             }
-        } catch (Exception e) {
-            log.error("Error saving news articles", e);
+        }
+        if (failed > 0) {
+            log.warn("Could not save {} of {} news articles", failed, articles.size());
         }
     }
     

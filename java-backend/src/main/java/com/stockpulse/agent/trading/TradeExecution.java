@@ -69,6 +69,10 @@ public class TradeExecution {
     @Column(columnDefinition = "TEXT")
     private String reason;
 
+    /** Paper strategy that made the decision (MOMENTUM, MOMENTUM_LOWVOL, SWING); null for manual actions. */
+    @Column(length = 32)
+    private String strategy;
+
     /** "paper" or "live", copied from config at the time of the decision. */
     @Column(nullable = false, length = 8)
     private String mode;

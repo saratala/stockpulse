@@ -14,7 +14,8 @@ services:
     ports: !override
       - "127.0.0.1:8181:8181"
     environment:
-      - APP_CORS_ORIGINS=http://localhost:3010
+      # Add your Tailscale address (https://<mac>.<tailnet>.ts.net) here when you set up remote access
+      - APP_CORS_ORIGINS=${APP_CORS_ORIGINS:-http://localhost:3010,http://127.0.0.1:3010}
     restart: unless-stopped
 
   frontend:

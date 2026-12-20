@@ -3,6 +3,7 @@ package com.stockpulse.agent.service;
 import com.stockpulse.agent.config.SP500Tickers;
 import com.stockpulse.agent.model.*;
 import com.stockpulse.agent.repository.*;
+import com.stockpulse.agent.signals.SignalCalculator;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -34,6 +35,8 @@ public class RealTimeDataService {
     private final SignalPredictionRepository signalPredictionRepository;
     private final HeikinAshiSignalRepository heikinAshiSignalRepository;
     private final StockInfoService stockInfoService;
+    private final com.stockpulse.agent.marketdata.DailyBarService dailyBars;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
     
     private final ExecutorService executorService = Executors.newFixedThreadPool(10);
     
@@ -237,26 +240,22 @@ public class RealTimeDataService {
             // Ensure the Stock entity exists before creating screening result (foreign key constraint)
             updateStockEntity(ticker, stockInfoOpt);
 
-            // Calculate screening score
-            double screeningScore = calculateScreeningScore(quote, stockInfoOpt);
-            
-            // Calculate volume ratio (simplified)
-            double volumeRatio = calculateVolumeRatio(ticker, quote.getVolume());
-            
+            SignalCalculator.Result calc = calculate(ticker, quote);
+
             ScreeningResult screeningResult = ScreeningResult.builder()
                 .ticker(ticker)
                 .name(stockInfoOpt.map(YahooFinanceService.StockInfo::getLongName).orElse(ticker))
                 .sector(stockInfoOpt.map(YahooFinanceService.StockInfo::getSector).orElse(null))
                 .screeningDate(LocalDateTime.now())
                 .currentPrice(quote.getPrice())
-                .screeningScore(BigDecimal.valueOf(screeningScore))
+                .screeningScore(BigDecimal.valueOf(calc == null ? 50.0 : calc.screeningScore()).setScale(2, RoundingMode.HALF_UP))
                 .changePercent(quote.getChangePercent())
                 .volume(quote.getVolume())
-                .volumeRatio(BigDecimal.valueOf(volumeRatio))
-                .emaStackAligned(quote.getChangePercent().compareTo(BigDecimal.ZERO) > 0)
-                .adxStrength(BigDecimal.valueOf(Math.random() * 40 + 20)) // Simplified
-                .stochPosition(BigDecimal.valueOf(Math.random() * 100))
-                .rsi(BigDecimal.valueOf(Math.random() * 40 + 30))
+                .volumeRatio(calc == null ? null : bd(calc.volumeRatio(), 2))
+                .emaStackAligned(calc != null && calc.emaStackAligned())
+                .adxStrength(calc == null ? null : bd(calc.adx(), 2))
+                .stochPosition(calc == null ? null : bd(calc.stochK(), 2))
+                .rsi(calc == null ? null : bd(calc.rsi14(), 2))
                 .marketCap(stockInfoOpt.map(YahooFinanceService.StockInfo::getMarketCap).orElse(null))
                 .peRatio(stockInfoOpt.map(YahooFinanceService.StockInfo::getPeRatio).orElse(null))
                 .beta(stockInfoOpt.map(YahooFinanceService.StockInfo::getBeta).orElse(null))
@@ -274,62 +273,87 @@ public class RealTimeDataService {
     private void generateSignalPrediction(String ticker) {
         try {
             log.debug("Generating signal prediction for ticker: {}", ticker);
-            
+
             Optional<YahooFinanceService.StockQuote> quoteOpt = yahooFinanceService.getCurrentQuote(ticker);
             if (!quoteOpt.isPresent()) {
                 return;
             }
-            
             YahooFinanceService.StockQuote quote = quoteOpt.get();
+            SignalCalculator.Sentiment sentiment = recentSentiment(ticker);
+            SignalCalculator.Result calc = SignalCalculator.calculate(
+                dailyBars.seriesWithLivePrice(ticker, quote.getPrice().doubleValue(), quote.getVolume() == null ? 0 : quote.getVolume()),
+                sentiment);
+            if (calc == null) {
+                log.debug("Not enough daily bars for {} to generate a signal", ticker);
+                return;
+            }
             Optional<YahooFinanceService.StockInfo> stockInfoOpt = stockInfoService.getStockInfo(ticker);
-            
-            // Determine signal type based on price movement
-            SignalPrediction.SignalType signalType = determineSignalType(quote.getChangePercent());
-            
-            // Calculate confidence
-            double confidence = calculateConfidence(quote, stockInfoOpt);
-            
-            // Generate price predictions
-            BigDecimal currentPrice = quote.getPrice();
-            BigDecimal predicted1h = currentPrice.multiply(BigDecimal.valueOf(1 + (Math.random() - 0.5) * 0.01));
-            BigDecimal predicted1d = currentPrice.multiply(BigDecimal.valueOf(1 + (Math.random() - 0.5) * 0.02));
-            BigDecimal predicted1w = currentPrice.multiply(BigDecimal.valueOf(1 + (Math.random() - 0.5) * 0.05));
-            
+            SignalPrediction.SignalType signalType = SignalPrediction.SignalType.valueOf(calc.direction().name());
+
             SignalPrediction signalPrediction = SignalPrediction.builder()
                 .ticker(ticker)
                 .timestamp(LocalDateTime.now())
-                .currentPrice(currentPrice)
+                .currentPrice(quote.getPrice())
                 .signalType(signalType)
-                .confidence(BigDecimal.valueOf(confidence))
-                .primaryReasons(new String[]{"Real-time price analysis", "Volume confirmation", "Market momentum"})
-                .screeningScore(BigDecimal.valueOf(calculateScreeningScore(quote, stockInfoOpt)))
-                .sector(stockInfoOpt.map(YahooFinanceService.StockInfo::getSector).orElse("Technology"))
-                .predictedPrice1h(predicted1h)
-                .predictedPrice1d(predicted1d)
-                .predictedPrice1w(predicted1w)
+                .confidence(bd(calc.confidence(), 2))
+                .primaryReasons(calc.reasons().toArray(new String[0]))
+                .screeningScore(bd(calc.screeningScore(), 2))
+                .sector(stockInfoOpt.map(YahooFinanceService.StockInfo::getSector).orElse(null))
+                .predictedPrice1h(bd(calc.predicted1h(), 4))
+                .predictedPrice1d(bd(calc.predicted1d(), 4))
+                .predictedPrice1w(bd(calc.predicted1w(), 4))
                 .volume(quote.getVolume())
-                .rsi(BigDecimal.valueOf(Math.random() * 40 + 30))
-                .macd(BigDecimal.valueOf((Math.random() - 0.5) * 2))
-                .bollingerPosition(BigDecimal.valueOf(Math.random()))
-                .sentimentScore(BigDecimal.valueOf((Math.random() - 0.5) * 0.5))
-                .sentimentConfidence(BigDecimal.valueOf(Math.random() * 0.5 + 0.5))
-                .sentimentImpact(Arrays.asList("immediate", "short-term", "long-term", "negligible").get((int)(Math.random() * 4)))
-                .newsCount((int)(Math.random() * 20 + 1))
+                .rsi(bd(calc.rsi14(), 4))
+                .macd(bd(calc.macd(), 6))
+                .bollingerPosition(bd(calc.bollingerPosition(), 2))
+                .sentimentScore(sentiment.avgScore() == null ? null : bd(sentiment.avgScore(), 3))
+                .sentimentConfidence(sentiment.avgConfidence() == null ? null : bd(sentiment.avgConfidence(), 3))
+                .sentimentImpact(SignalCalculator.sentimentImpact(sentiment))
+                .newsCount(sentiment.articles())
                 .build();
-            
+
             signalPredictionRepository.save(signalPrediction);
-            
-            // Also generate Heikin Ashi signal
-            generateHeikinAshiSignal(ticker, quote, stockInfoOpt, signalType, confidence);
-            
+
+            generateHeikinAshiSignal(ticker, quote, stockInfoOpt, signalType, calc.confidence(), calc);
+
         } catch (Exception e) {
             log.error("Error generating signal prediction for ticker: {}", ticker, e);
         }
     }
-    
+
+    private SignalCalculator.Result calculate(String ticker, YahooFinanceService.StockQuote quote) {
+        if (quote.getPrice() == null) return null;
+        return SignalCalculator.calculate(
+            dailyBars.seriesWithLivePrice(ticker, quote.getPrice().doubleValue(), quote.getVolume() == null ? 0 : quote.getVolume()),
+            recentSentiment(ticker));
+    }
+
+    /** Average LLM sentiment of the ticker's news over the last 48 hours. */
+    SignalCalculator.Sentiment recentSentiment(String ticker) {
+        try {
+            return jdbc.queryForObject("SELECT AVG(s.sentiment_score), AVG(s.confidence), COUNT(*) FROM sentiment_scores s "
+                    + "JOIN news_articles n ON n.id = s.news_article_id WHERE n.ticker = ? "
+                    + "AND n.published_at > NOW() - INTERVAL '48 hours' AND s.analysis_provider LIKE 'LLM-%'",
+                (rs, i) -> {
+                    int count = rs.getInt(3);
+                    if (count == 0) return SignalCalculator.Sentiment.NONE;
+                    double conf = rs.getDouble(2);
+                    return new SignalCalculator.Sentiment(rs.getDouble(1), rs.wasNull() ? null : conf, count);
+                }, ticker);
+        } catch (Exception e) {
+            log.debug("No sentiment for {}: {}", ticker, e.getMessage());
+            return SignalCalculator.Sentiment.NONE;
+        }
+    }
+
+    private static BigDecimal bd(double v, int scale) {
+        return Double.isNaN(v) || Double.isInfinite(v) ? null : BigDecimal.valueOf(v).setScale(scale, RoundingMode.HALF_UP);
+    }
+
     private void generateHeikinAshiSignal(String ticker, YahooFinanceService.StockQuote quote, 
                                         Optional<YahooFinanceService.StockInfo> stockInfoOpt,
-                                        SignalPrediction.SignalType signalType, double confidence) {
+                                        SignalPrediction.SignalType signalType, double confidence,
+                                        SignalCalculator.Result calc) {
         
         HeikinAshiSignal.SignalType haSignalType = convertToHeikinAshiSignalType(signalType);
         HeikinAshiSignal.TrendStrength trendStrength = determineTrendStrength(quote.getChangePercent());
@@ -347,8 +371,8 @@ public class RealTimeDataService {
             .currentPrice(currentPrice)
             .trendStrength(trendStrength)
             .riskLevel(riskLevel)
-            .supportLevel(currentPrice.multiply(BigDecimal.valueOf(0.97)))
-            .resistanceLevel(currentPrice.multiply(BigDecimal.valueOf(1.03)))
+            .supportLevel(bd(calc.support(), 4))      // 20-day low
+            .resistanceLevel(bd(calc.resistance(), 4)) // 20-day high
             .pivotLevel(currentPrice)
             .build();
         
@@ -361,77 +385,9 @@ public class RealTimeDataService {
         return DEFAULT_TICKERS;
     }
     
-    private double calculateScreeningScore(YahooFinanceService.StockQuote quote, 
-                                         Optional<YahooFinanceService.StockInfo> stockInfoOpt) {
-        double baseScore = 50.0;
-        
-        // Price momentum factor
-        double changePercent = quote.getChangePercent().doubleValue();
-        if (changePercent > 2) {
-            baseScore += 15;
-        } else if (changePercent > 0) {
-            baseScore += 8;
-        } else if (changePercent < -2) {
-            baseScore -= 15;
-        } else if (changePercent < 0) {
-            baseScore -= 8;
-        }
-        
-        // Volume factor (simplified)
-        if (quote.getVolume() > 1000000) {
-            baseScore += 10;
-        }
-        
-        // Market cap factor
-        if (stockInfoOpt.isPresent() && stockInfoOpt.get().getMarketCap() > 100000000000L) {
-            baseScore += 5;
-        }
-        
-        // Add some randomness
-        baseScore += (Math.random() - 0.5) * 20;
-        
-        return Math.max(50, Math.min(100, baseScore));
-    }
     
-    private double calculateVolumeRatio(String ticker, Long currentVolume) {
-        // Simplified volume ratio calculation
-        // In a real implementation, you'd compare with average volume
-        return Math.max(0.5, Math.min(3.0, 1.0 + (Math.random() - 0.5) * 0.5));
-    }
     
-    private SignalPrediction.SignalType determineSignalType(BigDecimal changePercent) {
-        double change = changePercent.doubleValue();
-        if (change > 1.0) {
-            return SignalPrediction.SignalType.BULLISH;
-        } else if (change < -1.0) {
-            return SignalPrediction.SignalType.BEARISH;
-        } else {
-            return SignalPrediction.SignalType.NEUTRAL;
-        }
-    }
     
-    private double calculateConfidence(YahooFinanceService.StockQuote quote, 
-                                     Optional<YahooFinanceService.StockInfo> stockInfoOpt) {
-        double baseConfidence = 60.0;
-        
-        // Higher confidence for larger moves
-        double changePercent = Math.abs(quote.getChangePercent().doubleValue());
-        if (changePercent > 2) {
-            baseConfidence += 15;
-        } else if (changePercent > 1) {
-            baseConfidence += 10;
-        }
-        
-        // Volume confidence boost
-        if (quote.getVolume() > 1000000) {
-            baseConfidence += 5;
-        }
-        
-        // Add some randomness
-        baseConfidence += (Math.random() - 0.5) * 10;
-        
-        return Math.max(50, Math.min(95, baseConfidence));
-    }
     
     private HeikinAshiSignal.SignalType convertToHeikinAshiSignalType(SignalPrediction.SignalType signalType) {
         switch (signalType) {

@@ -26,6 +26,7 @@ import java.util.List;
 public class AlpacaClient {
 
     private final WebClient client;
+    private final WebClient dataClient;
     private final Duration timeout;
     private final boolean configured;
 
@@ -39,6 +40,13 @@ public class AlpacaClient {
             .defaultHeader("APCA-API-SECRET-KEY", cfg.getSecretKey())
             .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
             .codecs(c -> c.defaultCodecs().maxInMemorySize(2 * 1024 * 1024))
+            .build();
+        this.dataClient = WebClient.builder()
+            .baseUrl(cfg.getDataUrl())
+            .defaultHeader("APCA-API-KEY-ID", cfg.getKeyId())
+            .defaultHeader("APCA-API-SECRET-KEY", cfg.getSecretKey())
+            .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
+            .codecs(c -> c.defaultCodecs().maxInMemorySize(16 * 1024 * 1024))
             .build();
         if (configured) {
             log.info("Alpaca client configured against {}", cfg.getBaseUrl());
@@ -66,6 +74,37 @@ public class AlpacaClient {
     public List<Order> getOrders(String status, int limit) {
         return getList("/v2/orders?status=" + status + "&limit=" + limit + "&direction=desc",
             new ParameterizedTypeReference<List<Order>>() {});
+    }
+
+    public Order getOrder(String orderId) {
+        return exchange(client.get().uri("/v2/orders/{id}", orderId), Order.class);
+    }
+
+    /**
+     * Latest trade and today's bar for up to a few hundred symbols, from Alpaca's market data API
+     * (free IEX feed). Symbols Alpaca doesn't know are simply absent from the result.
+     */
+    public java.util.Map<String, Snapshot> getSnapshots(java.util.Collection<String> symbols) {
+        ensureConfigured();
+        java.util.Map<String, Snapshot> out = new java.util.HashMap<>();
+        java.util.List<String> all = new java.util.ArrayList<>(symbols);
+        for (int i = 0; i < all.size(); i += 200) {
+            String batch = String.join(",", all.subList(i, Math.min(all.size(), i + 200)));
+            try {
+                java.util.Map<String, Snapshot> part = dataClient.get()
+                    .uri(u -> u.path("/v2/stocks/snapshots").queryParam("symbols", batch).queryParam("feed", "iex").build())
+                    .retrieve()
+                    .onStatus(HttpStatusCode::isError, this::toError)
+                    .bodyToMono(new ParameterizedTypeReference<java.util.Map<String, Snapshot>>() {})
+                    .block(timeout);
+                if (part != null) {
+                    part.forEach((k, v) -> { if (v != null) out.put(k, v); });
+                }
+            } catch (WebClientResponseException e) {
+                throw new AlpacaException(e.getStatusCode().value(), e.getResponseBodyAsString(), e);
+            }
+        }
+        return out;
     }
 
     public Order submitOrder(OrderRequest request) {

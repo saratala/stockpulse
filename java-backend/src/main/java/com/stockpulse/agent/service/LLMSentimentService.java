@@ -10,15 +10,21 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientRequestException;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Mono;
 
 import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 @Service
@@ -40,6 +46,63 @@ public class LLMSentimentService {
     
     @Value("${app.llm.provider:openai}")
     private String llmProvider;
+
+    @Value("${app.llm.openai.model:gpt-4o-mini}")
+    private String openaiModel;
+
+    @Value("${app.llm.anthropic.model:claude-haiku-5-5}")
+    private String anthropicModel;
+
+    @Value("${app.llm.ollama.base-url:http://host.docker.internal:11434}")
+    private String ollamaBaseUrl;
+
+    @Value("${app.llm.ollama.model:qwen2.5:7b}")
+    private String ollamaModel;
+
+    @Value("${app.llm.ollama.timeout-seconds:120}")
+    private int ollamaTimeoutSeconds;
+
+    static final Duration LLM_UNREACHABLE_BACKOFF = Duration.ofMinutes(5);
+
+    /** How long one batch may keep starting new articles; the rest wait for the next run. */
+    static final Duration BATCH_TIME_LIMIT = Duration.ofMinutes(5);
+
+    @Value("${app.llm.max-parallel-requests:2}")
+    private int maxParallelRequests;
+
+    /**
+     * Bounded pool for LLM calls. A local model answers one request at a time, so flooding it
+     * (previously: every article at once on the common pool) only builds a queue that outlives
+     * the batch and starves the next run.
+     */
+    private volatile ExecutorService llmExecutor;
+
+    private ExecutorService llmExecutor() {
+        if (llmExecutor == null) {
+            synchronized (this) {
+                if (llmExecutor == null) {
+                    llmExecutor = Executors.newFixedThreadPool(Math.max(1, maxParallelRequests), r -> {
+                        Thread t = new Thread(r, "llm-sentiment");
+                        t.setDaemon(true);
+                        return t;
+                    });
+                }
+            }
+        }
+        return llmExecutor;
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdownExecutor() {
+        if (llmExecutor != null) {
+            llmExecutor.shutdownNow();
+        }
+    }
+
+    /** Billing/auth/model errors repeat on every article; pause LLM calls instead of failing 1000s of times. */
+    static final Duration LLM_ERROR_BACKOFF = Duration.ofHours(1);
+    static final Duration LLM_RATE_LIMIT_BACKOFF = Duration.ofMinutes(1);
+    private volatile Instant llmBlockedUntil = Instant.EPOCH;
     
     private final WebClient webClient = WebClient.builder()
             .codecs(configurer -> configurer.defaultCodecs().maxInMemorySize(10 * 1024 * 1024))
@@ -55,6 +118,9 @@ public class LLMSentimentService {
             log.debug("LLM is disabled, using fallback sentiment analysis");
             return analyzeSentimentFallback(article);
         }
+        if (Instant.now().isBefore(llmBlockedUntil)) {
+            return analyzeSentimentFallback(article);
+        }
         
         try {
             switch (llmProvider.toLowerCase()) {
@@ -62,6 +128,8 @@ public class LLMSentimentService {
                     return analyzeWithOpenAI(article);
                 case "anthropic":
                     return analyzeWithAnthropic(article);
+                case "ollama":
+                    return analyzeWithOllama(article);
                 default:
                     log.warn("Unknown LLM provider: {}, using fallback", llmProvider);
                     return analyzeSentimentFallback(article);
@@ -77,13 +145,14 @@ public class LLMSentimentService {
             String prompt = buildSentimentPrompt(article);
             
             Map<String, Object> requestBody = new HashMap<>();
-            requestBody.put("model", "gpt-3.5-turbo");
+            requestBody.put("model", openaiModel);
             requestBody.put("messages", List.of(
                 Map.of("role", "system", "content", "You are a financial sentiment analyzer. Analyze the sentiment of financial news articles and return a JSON response with sentiment score (-1 to 1) and confidence (0 to 1)."),
                 Map.of("role", "user", "content", prompt)
             ));
             requestBody.put("max_tokens", 150);
             requestBody.put("temperature", 0.1);
+            requestBody.put("response_format", Map.of("type", "json_object"));
             
             String response = webClient.post()
                     .uri("https://api.openai.com/v1/chat/completions")
@@ -97,8 +166,11 @@ public class LLMSentimentService {
             
             return parseOpenAIResponse(response, article);
             
+        } catch (WebClientResponseException e) {
+            handleProviderError("OpenAI", openaiModel, e);
+            return analyzeSentimentFallback(article);
         } catch (Exception e) {
-            log.error("Error calling OpenAI API for article: {}", article.getTitle(), e);
+            log.warn("OpenAI sentiment call failed for '{}': {}", article.getTitle(), e.toString());
             return analyzeSentimentFallback(article);
         }
     }
@@ -108,8 +180,11 @@ public class LLMSentimentService {
             String prompt = buildSentimentPrompt(article);
             
             Map<String, Object> requestBody = new HashMap<>();
-            requestBody.put("model", "claude-3-haiku-20240307");
-            requestBody.put("max_tokens", 150);
+            requestBody.put("model", anthropicModel);
+            // Current Claude models think adaptively by default; low effort keeps a one-line
+            // classification cheap, and the headroom keeps thinking from truncating the JSON.
+            requestBody.put("max_tokens", 1024);
+            requestBody.put("output_config", Map.of("effort", "low"));
             requestBody.put("messages", List.of(
                 Map.of("role", "user", "content", prompt)
             ));
@@ -127,12 +202,89 @@ public class LLMSentimentService {
             
             return parseAnthropicResponse(response, article);
             
+        } catch (WebClientResponseException e) {
+            handleProviderError("Anthropic", anthropicModel, e);
+            return analyzeSentimentFallback(article);
         } catch (Exception e) {
-            log.error("Error calling Anthropic API for article: {}", article.getTitle(), e);
+            log.warn("Anthropic sentiment call failed for '{}': {}", article.getTitle(), e.toString());
             return analyzeSentimentFallback(article);
         }
     }
     
+    /**
+     * Local model served by Ollama (https://github.com/ollama/ollama/blob/main/docs/api.md).
+     * Requests queue on the local GPU, hence the longer timeout.
+     */
+    private SentimentScore analyzeWithOllama(NewsArticle article) {
+        try {
+            Map<String, Object> requestBody = new HashMap<>();
+            requestBody.put("model", ollamaModel);
+            requestBody.put("stream", false);
+            requestBody.put("format", "json");
+            requestBody.put("think", false);
+            requestBody.put("options", Map.of("temperature", 0.1, "num_predict", 200));
+            requestBody.put("messages", List.of(
+                Map.of("role", "system", "content", "You are a financial sentiment analyzer. Analyze the sentiment of financial news articles and return a JSON response with sentiment score (-1 to 1) and confidence (0 to 1)."),
+                Map.of("role", "user", "content", buildSentimentPrompt(article))
+            ));
+
+            String response = webClient.post()
+                    .uri(ollamaBaseUrl.replaceAll("/+$", "") + "/api/chat")
+                    .header("Content-Type", "application/json")
+                    .body(Mono.just(requestBody), Map.class)
+                    .retrieve()
+                    .bodyToMono(String.class)
+                    .timeout(Duration.ofSeconds(ollamaTimeoutSeconds))
+                    .block();
+
+            JsonNode content = objectMapper.readTree(response).path("message").path("content");
+            if (content.isTextual()) {
+                return parseSentimentFromContent(content.asText(), article);
+            }
+            log.warn("Ollama returned no message content for '{}'", article.getTitle());
+            return analyzeSentimentFallback(article);
+
+        } catch (WebClientResponseException e) {
+            handleProviderError("Ollama", ollamaModel, e);
+            return analyzeSentimentFallback(article);
+        } catch (WebClientRequestException e) {
+            pauseLlm(LLM_UNREACHABLE_BACKOFF, "Ollama is not reachable at " + ollamaBaseUrl + " (" + e.getMostSpecificCause().getMessage() + ")");
+            return analyzeSentimentFallback(article);
+        } catch (Exception e) {
+            log.warn("Ollama sentiment call failed for '{}': {}", article.getTitle(), e.toString());
+            return analyzeSentimentFallback(article);
+        }
+    }
+
+    /**
+     * Errors such as an unknown model (404), a bad key (401/403) or an exhausted balance (429
+     * insufficient_quota) fail identically for every article, so pause LLM calls and warn once.
+     */
+    private void handleProviderError(String provider, String model, WebClientResponseException e) {
+        int status = e.getStatusCode().value();
+        String body = e.getResponseBodyAsString();
+        boolean quota = status == 429 && (body.contains("insufficient_quota") || body.contains("credit_balance"));
+        Duration pause;
+        if (status == 401 || status == 403 || status == 404 || quota) {
+            pause = LLM_ERROR_BACKOFF;
+        } else if (status == 429 || status == 529) {
+            pause = LLM_RATE_LIMIT_BACKOFF;
+        } else {
+            log.warn("{} sentiment call failed with HTTP {} (model {})", provider, status, model);
+            return;
+        }
+        String detail = body.length() > 300 ? body.substring(0, 300) : body;
+        pauseLlm(pause, String.format("%s returned HTTP %d for model %s. Response: %s",
+                provider, status, model, detail.replaceAll("\\s+", " ")));
+    }
+
+    private void pauseLlm(Duration pause, String reason) {
+        if (Instant.now().isAfter(llmBlockedUntil)) {
+            log.warn("{}; using keyword sentiment for {} min", reason, Math.max(1, pause.toMinutes()));
+        }
+        llmBlockedUntil = Instant.now().plus(pause);
+    }
+
     private String buildSentimentPrompt(NewsArticle article) {
         return String.format("""
             Analyze the sentiment of this financial news article for stock ticker %s:
@@ -177,9 +329,13 @@ public class LLMSentimentService {
             JsonNode root = objectMapper.readTree(response);
             JsonNode content = root.get("content");
             
-            if (content != null && content.isArray() && content.size() > 0) {
-                String text = content.get(0).get("text").asText();
-                return parseSentimentFromContent(text, article);
+            // The response may start with a thinking block; use the first text block.
+            if (content != null && content.isArray()) {
+                for (JsonNode block : content) {
+                    if ("text".equals(block.path("type").asText()) && block.hasNonNull("text")) {
+                        return parseSentimentFromContent(block.get("text").asText(), article);
+                    }
+                }
             }
             
         } catch (Exception e) {
@@ -291,36 +447,40 @@ public class LLMSentimentService {
     public List<SentimentScore> analyzeSentimentBatch(List<NewsArticle> articles) {
         log.info("Analyzing sentiment for {} articles", articles.size());
         
+        // Articles not started before the deadline are skipped (null) and stay unscored, so the
+        // next scheduled run picks them up instead of piling more requests onto the model.
+        Instant deadline = Instant.now().plus(BATCH_TIME_LIMIT);
         List<CompletableFuture<SentimentScore>> futures = articles.stream()
-                .map(article -> CompletableFuture.supplyAsync(() -> analyzeSentiment(article)))
+                .map(article -> CompletableFuture.supplyAsync(
+                        () -> Instant.now().isAfter(deadline) ? null : analyzeSentiment(article),
+                        llmExecutor()))
                 .toList();
-        
+
         List<SentimentScore> results = new ArrayList<>();
-        
+
         try {
+            // Allow in-flight calls (up to the Ollama timeout) to finish after the deadline.
             CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
-                    .orTimeout(5, TimeUnit.MINUTES)
-                    .join();
-            
-            for (CompletableFuture<SentimentScore> future : futures) {
-                try {
-                    SentimentScore score = future.get();
-                    if (score != null) {
-                        results.add(score);
-                    }
-                } catch (Exception e) {
-                    log.error("Error getting sentiment analysis result", e);
-                }
-            }
-            
+                    .get(BATCH_TIME_LIMIT.toSeconds() + ollamaTimeoutSeconds + 10, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            log.warn("Sentiment batch still running after its time limit; saving the articles finished so far");
         } catch (Exception e) {
             log.error("Error in batch sentiment analysis", e);
+        }
+
+        for (CompletableFuture<SentimentScore> future : futures) {
+            if (future.isDone() && !future.isCompletedExceptionally()) {
+                SentimentScore score = future.getNow(null);
+                if (score != null) {
+                    results.add(score);
+                }
+            }
         }
         
         // Save results to database
         saveSentimentScores(results);
         
-        log.info("Completed sentiment analysis for {} articles", results.size());
+        log.info("Completed sentiment analysis for {} of {} articles", results.size(), articles.size());
         return results;
     }
     
@@ -346,8 +506,14 @@ public class LLMSentimentService {
                 if (!exists) {
                     sentimentScoreRepository.save(score);
                     log.debug("Saved sentiment score for article ID: {}", score.getNewsArticleId());
-                } else {
-                    log.debug("Sentiment score already exists for article ID: {}", score.getNewsArticleId());
+                } else if (isLlmScore(score)) {
+                    // Replace keyword-only scores with the model's; never overwrite another LLM score.
+                    List<SentimentScore> existing = sentimentScoreRepository.findByNewsArticleId(score.getNewsArticleId());
+                    if (existing.stream().allMatch(s -> "fallback".equals(s.getAnalysisProvider()))) {
+                        sentimentScoreRepository.deleteAll(existing);
+                        sentimentScoreRepository.save(score);
+                        log.debug("Upgraded keyword sentiment to LLM for article ID: {}", score.getNewsArticleId());
+                    }
                 }
             }
         } catch (Exception e) {
@@ -355,6 +521,10 @@ public class LLMSentimentService {
         }
     }
     
+    private static boolean isLlmScore(SentimentScore score) {
+        return score.getAnalysisProvider() != null && score.getAnalysisProvider().startsWith("LLM-");
+    }
+
     /**
      * Get aggregate sentiment for a ticker
      */

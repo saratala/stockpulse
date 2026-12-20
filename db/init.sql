@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS news_articles (
     id SERIAL PRIMARY KEY,
     ticker TEXT NOT NULL REFERENCES stocks(ticker),
     title TEXT NOT NULL,
-    url TEXT UNIQUE NOT NULL,
+    url TEXT NOT NULL,
     published_at TIMESTAMPTZ NOT NULL,
     source TEXT NOT NULL,
     content TEXT,
@@ -179,6 +179,8 @@ SELECT create_hypertable('signal_predictions', 'timestamp',
 CREATE INDEX IF NOT EXISTS idx_stock_prices_ticker_date ON stock_prices (ticker, date DESC);
 CREATE INDEX IF NOT EXISTS idx_technicals_ticker_date ON technicals (ticker, date DESC);
 CREATE INDEX IF NOT EXISTS idx_news_ticker_date ON news_articles (ticker, published_at DESC);
+-- One article can cover several stocks: unique per stock, not globally
+CREATE UNIQUE INDEX IF NOT EXISTS uq_news_ticker_url ON news_articles (ticker, url);
 CREATE INDEX IF NOT EXISTS idx_sentiment_ticker_date ON sentiment_scores (ticker, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_predictions_ticker_dates ON predictions (ticker, prediction_date DESC, target_date);
 CREATE INDEX IF NOT EXISTS idx_signal_predictions_ticker_time ON signal_predictions (ticker, timestamp DESC);
@@ -257,6 +259,8 @@ SELECT create_hypertable('prediction_validations', 'validation_timestamp',
 
 -- Create indexes for validation queries
 CREATE INDEX IF NOT EXISTS idx_pred_val_ticker_time ON prediction_validations (ticker, validation_timestamp DESC);
+-- "already validated?" lookup in PredictionValidationService
+CREATE INDEX IF NOT EXISTS idx_pred_val_lookup ON prediction_validations (ticker, timeframe, prediction_timestamp);
 CREATE INDEX IF NOT EXISTS idx_pred_val_timeframe ON prediction_validations (timeframe, validation_timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_pred_val_direction ON prediction_validations (direction_correct, timeframe);
 CREATE INDEX IF NOT EXISTS idx_pred_val_confidence ON prediction_validations (confidence DESC, direction_correct);
@@ -543,3 +547,68 @@ CREATE TABLE IF NOT EXISTS trade_executions (
 
 CREATE INDEX IF NOT EXISTS idx_trade_exec_ticker_time ON trade_executions (ticker, created_at);
 CREATE INDEX IF NOT EXISTS idx_trade_exec_action ON trade_executions (action, created_at);
+
+ALTER TABLE trade_executions ADD COLUMN IF NOT EXISTS strategy TEXT;
+
+-- -------------------------
+-- Tables: strategy_positions / strategy_state (paper strategies' own books; Alpaca nets
+-- positions per symbol, so each strategy's quantity, cost, stop and P&L are tracked here)
+-- -------------------------
+CREATE TABLE IF NOT EXISTS strategy_positions (
+    id BIGSERIAL PRIMARY KEY,
+    strategy TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    status TEXT NOT NULL,
+    qty NUMERIC(18,9),
+    entry_price NUMERIC(14,4),
+    entry_notional NUMERIC(14,2),
+    stop_price NUMERIC(14,4),
+    entry_order_id TEXT,
+    entry_at TIMESTAMPTZ,
+    entry_date DATE,
+    exit_order_id TEXT,
+    exit_price NUMERIC(14,4),
+    exit_at TIMESTAMPTZ,
+    exit_reason TEXT,
+    realized_pnl NUMERIC(14,2),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT strategy_pos_status_values CHECK (status IN ('PENDING_ENTRY', 'OPEN', 'PENDING_EXIT', 'CLOSED', 'FAILED'))
+);
+CREATE INDEX IF NOT EXISTS idx_strategy_pos_strategy_status ON strategy_positions (strategy, status);
+
+CREATE TABLE IF NOT EXISTS strategy_state (
+    strategy TEXT PRIMARY KEY,
+    budget NUMERIC(14,2) NOT NULL,
+    started_at TIMESTAMPTZ,
+    spy_start_price NUMERIC(14,4),
+    last_rebalance_date DATE,
+    last_swing_date DATE
+);
+
+-- -------------------------
+-- Table: trade_plans (conditional paper trades for the USER and CLAUDE books)
+-- -------------------------
+CREATE TABLE IF NOT EXISTS trade_plans (
+    id BIGSERIAL PRIMARY KEY,
+    strategy TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    trigger_symbol TEXT NOT NULL,
+    trigger_type TEXT NOT NULL,
+    trigger_price NUMERIC(14,4),
+    stop_price NUMERIC(14,4) NOT NULL,
+    target_price NUMERIC(14,4) NOT NULL,
+    notional NUMERIC(14,2) NOT NULL,
+    oco_group TEXT,
+    expires_at TIMESTAMPTZ,
+    status TEXT NOT NULL,
+    position_id BIGINT,
+    note TEXT,
+    status_reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    triggered_at TIMESTAMPTZ,
+    closed_at TIMESTAMPTZ,
+    CONSTRAINT trade_plan_status_values CHECK (status IN ('WAITING', 'ACTIVE', 'DONE', 'CANCELLED', 'EXPIRED', 'FAILED')),
+    CONSTRAINT trade_plan_trigger_values CHECK (trigger_type IN ('NOW', 'ABOVE', 'BELOW'))
+);
+CREATE INDEX IF NOT EXISTS idx_trade_plans_status ON trade_plans (status);

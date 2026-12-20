@@ -28,7 +28,7 @@ public class NewsArticle {
     @Column(nullable = false, columnDefinition = "TEXT")
     private String title;
     
-    @Column(nullable = false, unique = true, columnDefinition = "TEXT")
+    @Column(nullable = false, columnDefinition = "TEXT")  // unique per (ticker, url), see db/init.sql
     private String url;
     
     @Column(name = "published_at", nullable = false)
