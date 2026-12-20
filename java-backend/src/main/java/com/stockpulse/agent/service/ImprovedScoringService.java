@@ -23,6 +23,7 @@ public class ImprovedScoringService {
 
     private final StockPriceRepository stockPriceRepository;
     private final YahooFinanceService yahooFinanceService;
+    private final StockInfoService stockInfoService;
 
     @Data
     @Builder
@@ -169,7 +170,7 @@ public class ImprovedScoringService {
             String marketCapCategory = "UNKNOWN";
 
             try {
-                Optional<YahooFinanceService.StockInfo> stockInfoOpt = yahooFinanceService.getStockInfo(ticker);
+                Optional<YahooFinanceService.StockInfo> stockInfoOpt = stockInfoService.getStockInfo(ticker);
                 if (stockInfoOpt.isPresent()) {
                     YahooFinanceService.StockInfo stockInfo = stockInfoOpt.get();
                     if (stockInfo.getPeRatio() != null) {

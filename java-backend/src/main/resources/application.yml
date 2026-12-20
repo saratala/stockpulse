@@ -100,7 +100,7 @@ app:
         timeout: 10000
         retry-attempts: 3
     cache:
-      stock-info-ttl: 300 # 5 minutes
+      stock-info-ttl: 86400 # 24 hours; company info, 2 Finnhub calls per ticker
       price-data-ttl: 60  # 1 minute
     
   scheduling:
@@ -148,6 +148,8 @@ app:
   # Finnhub Real-Time WebSocket Configuration
   finnhub:
     api-key: ${FINNHUB_API_KEY:}
+    # REST budget for company info lookups (free tier: 60 calls/minute per key)
+    rest-calls-per-minute: ${FINNHUB_REST_CALLS_PER_MINUTE:40}
     websocket-url: wss://ws.finnhub.io
     enabled: ${FINNHUB_REALTIME_ENABLED:true}
     reconnect-delay-ms: 5000

@@ -69,7 +69,7 @@ public class YahooFinanceService {
         }
     }
     
-    @Cacheable(value = "stock-info", key = "#ticker")
+    /** Uncached: StockInfoService caches the combined result and calls this only as a fallback. */
     public Optional<StockInfo> getStockInfo(String ticker) {
         log.debug("Fetching stock info for ticker: {}", ticker);
         if (Instant.now().isBefore(stockInfoBlockedUntil)) {
@@ -214,16 +214,20 @@ public class YahooFinanceService {
             double fiftyTwoWeekHigh = summaryDetailNode.path("fiftyTwoWeekHigh").path("raw").asDouble();
             double fiftyTwoWeekLow = summaryDetailNode.path("fiftyTwoWeekLow").path("raw").asDouble();
             
+            if (longName.isEmpty()) {
+                return Optional.empty();
+            }
+            // Missing fields stay null rather than getting plausible-looking defaults.
             StockInfo stockInfo = StockInfo.builder()
                 .ticker(ticker)
-                .longName(longName.isEmpty() ? ticker + " Inc." : longName)
-                .sector(sector.isEmpty() ? "Technology" : sector)
-                .industry(industry.isEmpty() ? "Software" : industry)
-                .marketCap(marketCap)
+                .longName(longName)
+                .sector(sector.isEmpty() ? null : sector)
+                .industry(industry.isEmpty() ? null : industry)
+                .marketCap(marketCap > 0 ? marketCap : null)
                 .peRatio(peRatio > 0 ? BigDecimal.valueOf(peRatio) : null)
-                .beta(beta > 0 ? BigDecimal.valueOf(beta) : BigDecimal.valueOf(1.0))
-                .fiftyTwoWeekHigh(BigDecimal.valueOf(fiftyTwoWeekHigh))
-                .fiftyTwoWeekLow(BigDecimal.valueOf(fiftyTwoWeekLow))
+                .beta(beta > 0 ? BigDecimal.valueOf(beta) : null)
+                .fiftyTwoWeekHigh(fiftyTwoWeekHigh > 0 ? BigDecimal.valueOf(fiftyTwoWeekHigh) : null)
+                .fiftyTwoWeekLow(fiftyTwoWeekLow > 0 ? BigDecimal.valueOf(fiftyTwoWeekLow) : null)
                 .lastUpdated(LocalDateTime.now())
                 .build();
             

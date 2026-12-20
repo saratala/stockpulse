@@ -27,7 +27,7 @@ class RealTimeDataServiceTest {
     private final RealTimeDataService service = new RealTimeDataService(
         mock(YahooFinanceService.class), mock(StockRepository.class), stockPriceRepository,
         mock(ScreeningResultRepository.class), mock(SignalPredictionRepository.class),
-        mock(HeikinAshiSignalRepository.class));
+        mock(HeikinAshiSignalRepository.class), mock(StockInfoService.class));
 
     private static YahooFinanceService.StockQuote quote(double price, long volume) {
         return YahooFinanceService.StockQuote.builder()
