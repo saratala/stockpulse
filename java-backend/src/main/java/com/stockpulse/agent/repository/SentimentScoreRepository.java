@@ -52,4 +52,6 @@ public interface SentimentScoreRepository extends JpaRepository<SentimentScore, 
     boolean existsByArticleId(Long articleId);
     
     boolean existsByNewsArticleId(Long newsArticleId);
+
+    List<SentimentScore> findByNewsArticleId(Long newsArticleId);
 }

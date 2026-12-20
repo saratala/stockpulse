@@ -124,6 +124,33 @@ public class SentimentAnalysisService {
     }
     
     /**
+     * Refresh company news for every tracked stock. Scoring is left to the scheduled sentiment
+     * job, which works through unscored articles at the pace the LLM allows. (The old job ran
+     * analyzeActiveTickers, which only ever reached the first 20 tickers alphabetically.)
+     */
+    public void refreshNewsForAllTickers() {
+        List<String> tickers = stockRepository.findAllTickers();
+        if (tickers.isEmpty()) {
+            tickers = defaultTickers;
+        }
+        log.info("Refreshing news for {} tickers", tickers.size());
+        int articles = 0;
+        int withNews = 0;
+        for (String ticker : tickers) {
+            try {
+                int n = newsService.fetchNewsForTicker(ticker).size();
+                articles += n;
+                if (n > 0) {
+                    withNews++;
+                }
+            } catch (Exception e) {
+                log.warn("News refresh failed for {}: {}", ticker, e.getMessage());
+            }
+        }
+        log.info("News refresh done: {} articles across {}/{} tickers", articles, withNews, tickers.size());
+    }
+
+    /**
      * Update sentiment analysis for recent news
      */
     @Transactional

@@ -40,6 +40,12 @@ services:
       - JAVA_OPTS=-Xmx2g -Xms1g -XX:+UseG1GC
     volumes:
       # GoFin radar pages (read-only) and the runner's status/export/trigger files
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-claude-haiku-5-5}
+      - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:7b}
       - ${GOFIN_DIR:-../GoFin}/publish:/gofin/publish:ro
       - gofin_control:/gofin-control
     depends_on:

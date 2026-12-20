@@ -45,4 +45,6 @@ public interface NewsArticleRepository extends JpaRepository<NewsArticle, Long> 
     boolean existsByUrl(String url);
     
     boolean existsByTitleAndUrl(String title, String url);
+
+    boolean existsByTickerAndUrl(String ticker, String url);
 }

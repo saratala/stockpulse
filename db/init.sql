@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS news_articles (
     id SERIAL PRIMARY KEY,
     ticker TEXT NOT NULL REFERENCES stocks(ticker),
     title TEXT NOT NULL,
-    url TEXT UNIQUE NOT NULL,
+    url TEXT NOT NULL,
     published_at TIMESTAMPTZ NOT NULL,
     source TEXT NOT NULL,
     content TEXT,
@@ -179,6 +179,8 @@ SELECT create_hypertable('signal_predictions', 'timestamp',
 CREATE INDEX IF NOT EXISTS idx_stock_prices_ticker_date ON stock_prices (ticker, date DESC);
 CREATE INDEX IF NOT EXISTS idx_technicals_ticker_date ON technicals (ticker, date DESC);
 CREATE INDEX IF NOT EXISTS idx_news_ticker_date ON news_articles (ticker, published_at DESC);
+-- One article can cover several stocks: unique per stock, not globally
+CREATE UNIQUE INDEX IF NOT EXISTS uq_news_ticker_url ON news_articles (ticker, url);
 CREATE INDEX IF NOT EXISTS idx_sentiment_ticker_date ON sentiment_scores (ticker, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_predictions_ticker_dates ON predictions (ticker, prediction_date DESC, target_date);
 CREATE INDEX IF NOT EXISTS idx_signal_predictions_ticker_time ON signal_predictions (ticker, timestamp DESC);
@@ -257,6 +259,8 @@ SELECT create_hypertable('prediction_validations', 'validation_timestamp',
 
 -- Create indexes for validation queries
 CREATE INDEX IF NOT EXISTS idx_pred_val_ticker_time ON prediction_validations (ticker, validation_timestamp DESC);
+-- "already validated?" lookup in PredictionValidationService
+CREATE INDEX IF NOT EXISTS idx_pred_val_lookup ON prediction_validations (ticker, timeframe, prediction_timestamp);
 CREATE INDEX IF NOT EXISTS idx_pred_val_timeframe ON prediction_validations (timeframe, validation_timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_pred_val_direction ON prediction_validations (direction_correct, timeframe);
 CREATE INDEX IF NOT EXISTS idx_pred_val_confidence ON prediction_validations (confidence DESC, direction_correct);

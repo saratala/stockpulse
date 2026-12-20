@@ -7,6 +7,7 @@ import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -19,6 +20,11 @@ public interface PredictionValidationRepository extends JpaRepository<Prediction
     List<PredictionValidation> findByTimeframeOrderByValidationTimestampDesc(String timeframe);
 
     List<PredictionValidation> findByTickerAndTimeframeOrderByValidationTimestampDesc(String ticker, String timeframe);
+
+    boolean existsByTickerAndTimeframeAndPredictionTimestamp(String ticker, String timeframe, LocalDateTime predictionTimestamp);
+
+    List<PredictionValidation> findByTimeframeAndValidationTimestampGreaterThanEqualAndValidationTimestampLessThan(
+            String timeframe, LocalDateTime start, LocalDateTime end);
 
     @Query("SELECT pv FROM PredictionValidation pv WHERE pv.validationTimestamp >= :since ORDER BY pv.validationTimestamp DESC")
     List<PredictionValidation> findRecentValidations(@Param("since") LocalDateTime since);
@@ -72,6 +78,7 @@ public interface PredictionValidationRepository extends JpaRepository<Prediction
     List<Object[]> getSignalTypePerformance(@Param("since") LocalDateTime since);
 
     // Native insert to handle composite key with auto-generated id
+    @Transactional
     @Modifying
     @Query(value = "INSERT INTO prediction_validations (ticker, prediction_timestamp, validation_timestamp, " +
            "timeframe, signal_type, predicted_price, prediction_price, confidence, actual_price, " +

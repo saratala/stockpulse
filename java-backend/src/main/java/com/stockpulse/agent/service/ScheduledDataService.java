@@ -106,7 +106,7 @@ public class ScheduledDataService {
     public void fetchNewsForAllTickers() {
         log.info("Starting scheduled news fetch for all tickers...");
         try {
-            sentimentAnalysisService.analyzeActiveTickers();
+            sentimentAnalysisService.refreshNewsForAllTickers();
             log.info("Scheduled news fetch for all tickers completed successfully");
         } catch (Exception e) {
             log.error("Error during scheduled news fetch", e);

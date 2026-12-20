@@ -70,3 +70,4 @@ db/backup/stockpulse_data.sql
 
 # Self-hosting database dumps
 backups/
+backtest-output/

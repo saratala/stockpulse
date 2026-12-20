@@ -53,7 +53,7 @@ public class HistoricalDataFetcherScheduler {
     // Priority tickers to fetch first
     private static final List<String> PRIORITY_TICKERS = Arrays.asList(
             "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NVDA", "TSLA", "NFLX",
-            "AMD", "INTC", "CRM", "ADBE", "PYPL", "QCOM", "AVGO", "ORCL"
+            "AMD", "INTC", "CRM", "ADBE", "PYPL", "QCOM", "AVGO", "ORCL", "MU"
     );
 
     /**
@@ -99,6 +99,11 @@ public class HistoricalDataFetcherScheduler {
             if (result.isSuccess()) {
                 log.info("Successfully fetched {} records for {} on {} ({} duplicates)",
                         result.getRecordsSaved(), ticker, dateToFetch, result.getDuplicatesSkipped());
+                lastFetchedDate.put(ticker, dateToFetch);
+            } else if ("No data returned".equals(result.getError())) {
+                // Market holiday (e.g. Thanksgiving): nothing to fetch, so move on instead of
+                // retrying the same date forever and never reaching older or newer days.
+                log.info("No trading data for {} on {} (market holiday?); skipping", ticker, dateToFetch);
                 lastFetchedDate.put(ticker, dateToFetch);
             } else {
                 log.warn("Failed to fetch data for {} on {}: {}", ticker, dateToFetch, result.getError());

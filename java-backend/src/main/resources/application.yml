@@ -1,4 +1,10 @@
 spring:
+  task:
+    scheduling:
+      pool:
+        # Spring's default is ONE thread shared by every @Scheduled job: a single slow job
+        # (e.g. prediction validation) silently stopped price, intraday and screening runs.
+        size: ${SCHEDULER_POOL_SIZE:4}
   application:
     name: stockpulse-agent
   
@@ -232,15 +238,21 @@ app:
   # LLM Configuration
   llm:
     enabled: true
-    provider: openai # options: openai, anthropic, fallback
+    provider: ${LLM_PROVIDER:openai} # options: openai, anthropic, ollama
+    # Concurrent LLM calls per batch; a local Ollama model serves about one at a time
+    max-parallel-requests: ${LLM_MAX_PARALLEL:2}
+    ollama:
+      base-url: ${OLLAMA_BASE_URL:http://host.docker.internal:11434}
+      model: ${OLLAMA_MODEL:qwen2.5:7b}
+      timeout-seconds: 120
     openai:
       api-key: ${OPENAI_API_KEY:}
-      model: gpt-3.5-turbo
+      model: ${OPENAI_MODEL:gpt-4o-mini}
       max-tokens: 150
       temperature: 0.1
     anthropic:
       api-key: ${ANTHROPIC_API_KEY:}
-      model: claude-3-haiku-20240307
+      model: ${ANTHROPIC_MODEL:claude-haiku-5-5}
       max-tokens: 150
     
     # Sentiment analysis configuration
