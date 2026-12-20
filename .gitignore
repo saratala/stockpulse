@@ -67,3 +67,6 @@ java-backend/build/
 
 # Uncompressed DB dump (commit the .gz instead)
 db/backup/stockpulse_data.sql
+
+# Self-hosting database dumps
+backups/
